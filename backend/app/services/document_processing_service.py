@@ -1,0 +1,197 @@
+"""Document processing service orchestrating PDF extraction and text chunking.
+
+Pipeline (Phase 3 — no ChromaDB or Gemini calls yet):
+1. Validate document_id format.
+2. Locate the uploaded PDF safely in backend/storage/uploads/.
+3. Extract text page by page with PyMuPDF (preserving 1-based page numbers).
+4. Split extracted pages into overlapping word-based chunks with metadata.
+5. Update document metadata status in the local JSON registry.
+6. Return structured processing stats (never the full extracted PDF text).
+"""
+
+import json
+import os
+import threading
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+from app.config import settings
+from app.ingestion.chunker import chunk_document_pages
+from app.ingestion.pdf_extractor import PDFExtractionError, extract_pdf_document
+
+_registry_lock = threading.RLock()
+
+
+class InvalidDocumentIdError(ValueError):
+    """Raised when a document_id is not a valid UUID."""
+
+
+class DocumentNotFoundError(LookupError):
+    """Raised when a document record or its uploaded PDF file cannot be found."""
+
+
+def validate_document_id(document_id: str) -> str:
+    """Ensure document_id is a valid UUID string to prevent path injection."""
+    try:
+        parsed = uuid.UUID(str(document_id).strip())
+        return str(parsed)
+    except (ValueError, AttributeError) as exc:
+        raise InvalidDocumentIdError("Invalid document_id format.") from exc
+
+
+def load_registry() -> List[Dict[str, object]]:
+    """Load uploaded document metadata thread-safely from storage/documents_registry.json."""
+    with _registry_lock:
+        if not settings.registry_path.exists():
+            return []
+        try:
+            data = json.loads(settings.registry_path.read_text(encoding="utf-8"))
+            return data if isinstance(data, list) else []
+        except (json.JSONDecodeError, OSError):
+            return []
+
+
+def save_registry(records: List[Dict[str, object]]) -> None:
+    """Atomically persist document metadata to prevent partial/corrupted writes."""
+    with _registry_lock:
+        settings.ensure_storage_dirs()
+        tmp_path: Path = settings.registry_path.with_suffix(".json.tmp")
+        tmp_path.write_text(json.dumps(records, indent=2), encoding="utf-8")
+        os.replace(tmp_path, settings.registry_path)
+
+
+def _update_registry_record(document_id: str, updates: Dict[str, object]) -> None:
+    """Merge status/processing metadata updates atomically under the registry lock."""
+    with _registry_lock:
+        records = load_registry()
+        updated = False
+        for record in records:
+            if record.get("document_id") == document_id:
+                record.update(updates)
+                updated = True
+                break
+        if updated:
+            save_registry(records)
+
+
+def _locate_document(document_id: str) -> Tuple[Dict[str, object], object]:
+    """Locate both registry metadata and safe on-disk PDF path."""
+    records = load_registry()
+    target = next((r for r in records if r.get("document_id") == document_id), None)
+    if target is None:
+        raise DocumentNotFoundError(f"Document '{document_id}' not found.")
+
+    stored_filename = str(target.get("stored_filename") or f"{document_id}.pdf")
+    stored_path = (settings.upload_dir / stored_filename).resolve()
+
+    if stored_path.parent != settings.upload_dir.resolve() or not stored_path.exists():
+        raise DocumentNotFoundError(
+            f"PDF file for document '{document_id}' is missing from storage."
+        )
+
+    return target, stored_path
+
+
+def extract_and_chunk_document(
+    document_id: str,
+    chunk_size: Optional[int] = None,
+    chunk_overlap: Optional[int] = None,
+) -> Dict[str, object]:
+    """Run full extraction and chunking for a stored PDF and return summary + chunks.
+
+    Intended for internal service use (Phase 4 will pass `chunks` directly
+    to Sentence Transformers + ChromaDB). API routes should return only the
+    lightweight `summary` dictionary without the full extracted text.
+    """
+    valid_id = validate_document_id(document_id)
+    record, stored_path = _locate_document(valid_id)
+    filename = str(record.get("filename", stored_path.name))
+
+    effective_size = chunk_size if chunk_size is not None else settings.chunk_size
+    effective_overlap = (
+        chunk_overlap if chunk_overlap is not None else settings.chunk_overlap
+    )
+
+    try:
+        extraction = extract_pdf_document(stored_path)
+        chunks = chunk_document_pages(
+            pages=extraction["pages"],
+            document_id=valid_id,
+            filename=filename,
+            chunk_size=effective_size,
+            chunk_overlap=effective_overlap,
+        )
+    except PDFExtractionError:
+        _update_registry_record(
+            valid_id,
+            {
+                "status": "error",
+                "processed_at": datetime.now(timezone.utc).isoformat(),
+            },
+        )
+        raise
+
+    total_pages = int(extraction["total_pages"])
+    extracted_pages = int(extraction["extracted_pages"])
+    empty_pages = list(extraction["empty_pages"])
+    total_chars = int(extraction["total_characters"])
+    total_chunks = len(chunks)
+
+    if extracted_pages == 0:
+        processing_status = "processed_empty"
+        message = (
+            "PDF processed, but no selectable text was found on any page "
+            "(it may contain blank pages or scanned images)."
+        )
+    else:
+        processing_status = "processed"
+        message = (
+            "PDF text extracted and chunked successfully. "
+            "Embedding generation and ChromaDB indexing will run in Phase 4."
+        )
+
+    _update_registry_record(
+        valid_id,
+        {
+            "status": processing_status,
+            "page_count": total_pages,
+            "extracted_pages": extracted_pages,
+            "total_chunks": total_chunks,
+            "processed_at": datetime.now(timezone.utc).isoformat(),
+        },
+    )
+
+    summary = {
+        "document_id": valid_id,
+        "filename": filename,
+        "total_pages": total_pages,
+        "extracted_pages": extracted_pages,
+        "empty_pages": empty_pages,
+        "total_extracted_characters": total_chars,
+        "total_chunks": total_chunks,
+        "chunk_size_words": effective_size,
+        "chunk_overlap_words": effective_overlap,
+        "processing_status": processing_status,
+        "message": message,
+    }
+
+    return {
+        "summary": summary,
+        "chunks": chunks,
+    }
+
+
+def process_document(
+    document_id: str,
+    chunk_size: Optional[int] = None,
+    chunk_overlap: Optional[int] = None,
+) -> Dict[str, object]:
+    """Process a stored PDF and return ONLY structured summary metadata."""
+    result = extract_and_chunk_document(
+        document_id=document_id,
+        chunk_size=chunk_size,
+        chunk_overlap=chunk_overlap,
+    )
+    return result["summary"]

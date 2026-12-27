@@ -1,0 +1,8 @@
+# Notebook-only dependencies for NEXUS AI Phase 7 experiments
+# Install into the existing backend/.venv without altering production versions:
+#   backend\.venv\Scripts\pip.exe install -r notebooks\requirements.txt
+
+ipykernel>=6.29.0
+jupyterlab>=4.2.0
+pandas>=2.2.0
+matplotlib>=3.9.0
