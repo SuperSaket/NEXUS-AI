@@ -12,13 +12,20 @@ Pipeline:
 from datetime import datetime, timezone
 from typing import Dict
 
+from app.db.pgvector_store import PgVectorStoreError
 from app.ingestion.pdf_extractor import PDFExtractionError
 from app.services.document_processing_service import (
     _update_registry_record,
     extract_and_chunk_document,
 )
-from app.vectorstore.chroma_store import VectorStoreError, replace_document_chunks
-from app.vectorstore.embeddings import EmbeddingError, generate_embeddings
+from app.services.storage_provider import (
+    active_collection_name,
+    generate_document_embeddings,
+    replace_document_chunks,
+)
+from app.vectorstore.chroma_store import VectorStoreError
+from app.vectorstore.embeddings import EmbeddingError
+from app.vectorstore.gemini_embeddings import GeminiEmbeddingError
 
 
 def index_document(document_id: str) -> Dict[str, object]:
@@ -56,9 +63,15 @@ def index_document(document_id: str) -> Dict[str, object]:
 
     try:
         texts = [str(chunk["text"]) for chunk in chunks]
-        embeddings = generate_embeddings(texts)
+        embeddings = generate_document_embeddings(texts)
         indexed_count = replace_document_chunks(valid_id, chunks, embeddings)
-    except (EmbeddingError, VectorStoreError, PDFExtractionError):
+    except (
+        EmbeddingError,
+        GeminiEmbeddingError,
+        VectorStoreError,
+        PgVectorStoreError,
+        PDFExtractionError,
+    ):
         _update_registry_record(
             valid_id,
             {
@@ -78,6 +91,7 @@ def index_document(document_id: str) -> Dict[str, object]:
         },
     )
 
+    store_label = active_collection_name()
     return {
         "document_id": valid_id,
         "filename": filename,
@@ -86,6 +100,6 @@ def index_document(document_id: str) -> Dict[str, object]:
         "indexing_status": "indexed",
         "message": (
             f"Successfully embedded and stored {indexed_count} chunk(s) "
-            "in ChromaDB (nexus_documents)."
+            f"in vector store ({store_label})."
         ),
     }

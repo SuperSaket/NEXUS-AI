@@ -99,7 +99,7 @@ export default function ChatInput({
         {isUploading && (
           <div className="chat-upload-status" role="status" aria-live="polite">
             <Loader2 size={13} className="chat-spin-icon" />
-            <span>Uploading, extracting & indexing PDF into ChromaDB…</span>
+            <span>Uploading, extracting & indexing PDF into the vector store…</span>
           </div>
         )}
 

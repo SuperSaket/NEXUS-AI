@@ -107,18 +107,106 @@ export function getDocumentFileUrl(documentId, pageNumber = null) {
   return base;
 }
 
+/** Append a 1-based `#page=N` fragment safely to a PDF URL. */
+export function withPdfPageFragment(url, pageNumber = null) {
+  const cleanBase = String(url || '').split('#')[0];
+  const page = Number(pageNumber);
+  if (cleanBase && Number.isInteger(page) && page >= 1) {
+    return `${cleanBase}#page=${page}`;
+  }
+  return cleanBase;
+}
+
+/**
+ * Fetch a short-lived signed preview URL when running in Supabase mode (`?format=json`).
+ * Falls back cleanly to the direct backend inline URL when running in local mode.
+ */
+export async function getDocumentSignedUrl(documentId, { signal = undefined } = {}) {
+  const endpoint = `${API_BASE_URL}/api/documents/${encodeURIComponent(documentId)}/file?format=json`;
+  const response = await fetch(endpoint, { signal });
+  if (!response.ok) {
+    const message = await parseErrorMessage(response);
+    const error = new Error(message);
+    error.status = response.status;
+    throw error;
+  }
+
+  const contentType = (response.headers.get('content-type') || '').toLowerCase();
+  if (contentType.includes('application/json')) {
+    const data = await response.json();
+    if (data?.signed_url) {
+      return {
+        url: data.signed_url,
+        expiresIn: data.expires_in ?? 300,
+        isSigned: true,
+      };
+    }
+  }
+
+  return {
+    url: getDocumentFileUrl(documentId),
+    expiresIn: null,
+    isSigned: false,
+  };
+}
+
 /** GET /api/documents */
 export async function listDocuments() {
   return apiRequest('/api/documents');
 }
 
-/** POST /api/documents/upload */
+/** POST /api/documents/upload (local mode fallback / small PDFs) */
 export async function uploadDocument(file) {
   const formData = new FormData();
   formData.append('file', file);
   return apiRequest('/api/documents/upload', {
     method: 'POST',
     body: formData,
+  });
+}
+
+/** POST /api/documents/upload-url (Step 1 of direct Supabase signed upload) */
+export async function requestUploadUrl({ filename, sizeBytes, contentType = 'application/pdf' }) {
+  return apiRequest('/api/documents/upload-url', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      filename,
+      size_bytes: sizeBytes,
+      content_type: contentType || 'application/pdf',
+    }),
+  });
+}
+
+/** Direct browser PUT upload to private Supabase Storage signed URL (bypasses FastAPI/Vercel body limit). */
+export async function uploadFileToSignedUrl(signedUrl, file) {
+  let response;
+  try {
+    response = await fetch(signedUrl, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': file.type || 'application/pdf',
+      },
+      body: file,
+    });
+  } catch {
+    throw new Error(
+      'Direct upload to private cloud storage failed. Please check your connection and try again.'
+    );
+  }
+
+  if (!response.ok) {
+    throw new Error(
+      `Direct cloud storage upload failed (${response.status} ${response.statusText || 'Error'}).`
+    );
+  }
+  return true;
+}
+
+/** POST /api/documents/{document_id}/confirm (Step 3 of direct Supabase signed upload) */
+export async function confirmDocumentUpload(documentId) {
+  return apiRequest(`/api/documents/${encodeURIComponent(documentId)}/confirm`, {
+    method: 'POST',
   });
 }
 

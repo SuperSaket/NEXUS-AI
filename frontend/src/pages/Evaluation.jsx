@@ -61,7 +61,7 @@ function buildInitialCases(perDocument = []) {
 }
 
 /**
- * Live RAG Evaluation Dashboard reporting genuine ChromaDB metrics,
+ * Live RAG Evaluation Dashboard reporting genuine vector store metrics,
  * storage sizes, and real retrieval latency/accuracy benchmarks.
  * Zero sample or hardcoded metrics are shown.
  */
@@ -172,8 +172,8 @@ export default function Evaluation() {
           <div>
             <h2 className="page-title">RAG Evaluation Dashboard</h2>
             <p className="page-subtitle">
-              Live measurements computed directly from ChromaDB, local storage, and real
-              retrieval queries — zero Gemini quota consumed.
+              Live measurements computed directly from your active vector store, document
+              metadata, and real retrieval benchmarks.
             </p>
           </div>
         </div>
@@ -239,7 +239,7 @@ export default function Evaluation() {
             </div>
 
             {loadingStats ? (
-              <p className="empty-inline">Reading live ChromaDB metadata…</p>
+              <p className="empty-inline">Reading live vector store metadata…</p>
             ) : !stats?.per_document?.length ? (
               <p className="empty-inline">No documents found in the backend registry.</p>
             ) : (
@@ -305,7 +305,7 @@ export default function Evaluation() {
                   <span>{formatFileSize(stats.uploads_storage_bytes)}</span>
                 </div>
                 <div className="eval-kv-row">
-                  <span>ChromaDB SQLite</span>
+                  <span>Vector DB Storage</span>
                   <span>{formatFileSize(stats.chroma_storage_bytes)}</span>
                 </div>
               </div>
@@ -319,8 +319,8 @@ export default function Evaluation() {
             <div>
               <h3 className="section-panel-title">Live Retrieval Benchmark</h3>
               <p className="eval-section-note">
-                Runs real embedding + ChromaDB searches and measures actual cosine similarity
-                scores and latency.
+                Runs real embedding and vector store searches to measure actual cosine
+                similarity scores and latency.
               </p>
             </div>
             <button
@@ -435,7 +435,7 @@ export default function Evaluation() {
                 <div className="metric-card">
                   <div className="metric-label">Avg Latency</div>
                   <div className="metric-value">{evalResult.avg_latency_ms} ms</div>
-                  <div className="metric-note">Embed + ChromaDB search</div>
+                  <div className="metric-note">Embed + vector search</div>
                 </div>
                 <div className="metric-card">
                   <div className="metric-label">Avg Relevant Score</div>

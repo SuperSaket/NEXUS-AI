@@ -11,18 +11,33 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, List
 
-from fastapi import APIRouter, File, HTTPException, UploadFile, status
-from fastapi.responses import FileResponse
+from fastapi import APIRouter, File, HTTPException, Query, UploadFile, status
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 
 from app.config import settings
-from app.ingestion.pdf_extractor import PDFExtractionError, get_pdf_page_count
+from app.db.document_repository import (
+    DocumentRepositoryError,
+    create_document_record,
+    delete_document_record,
+    update_document_record,
+)
+from app.db.pgvector_store import PgVectorStoreError
+from app.db.supabase_client import SupabaseClientError, SupabaseConfigurationError
+from app.ingestion.pdf_extractor import (
+    PDFExtractionError,
+    get_pdf_page_count,
+    get_pdf_page_count_bytes,
+)
 from app.models.schemas import (
     DocumentDeleteResponse,
+    DocumentFileUrlResponse,
     DocumentIndexResponse,
     DocumentInfo,
     DocumentListResponse,
     DocumentProcessResponse,
     DocumentUploadResponse,
+    UploadUrlRequest,
+    UploadUrlResponse,
 )
 from app.services.document_processing_service import (
     DocumentNotFoundError,
@@ -34,8 +49,23 @@ from app.services.document_processing_service import (
     validate_document_id,
 )
 from app.services.indexing_service import index_document
-from app.vectorstore.chroma_store import VectorStoreError, delete_document_chunks
+from app.services.storage_provider import delete_document_chunks
+from app.storage.supabase_storage import (
+    SupabaseStorageError,
+    create_signed_download_url,
+    create_signed_upload_url,
+    delete_pdf_object,
+    download_pdf_bytes,
+    upload_pdf_bytes,
+)
+from app.vectorstore.chroma_store import VectorStoreError
 from app.vectorstore.embeddings import EmbeddingError
+from app.vectorstore.gemini_embeddings import (
+    GeminiEmbeddingAuthError,
+    GeminiEmbeddingConfigError,
+    GeminiEmbeddingError,
+    GeminiEmbeddingQuotaError,
+)
 
 router = APIRouter(prefix="/api/documents", tags=["Documents"])
 
@@ -57,6 +87,180 @@ def _load_registry() -> List[Dict[str, object]]:
 def _save_registry(records: List[Dict[str, object]]) -> None:
     """Persist document metadata via the shared processing service helper."""
     save_registry(records)
+
+
+@router.post(
+    "/upload-url",
+    response_model=UploadUrlResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Request a short-lived signed URL for direct PDF upload to private Supabase Storage",
+)
+def request_signed_upload_url(payload: UploadUrlRequest) -> UploadUrlResponse:
+    """Create a pending document row and return a private signed upload URL."""
+    if not settings.use_supabase:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Signed upload URLs require STORAGE_BACKEND=supabase.",
+        )
+
+    safe_filename = _sanitize_filename(payload.filename)
+    if not safe_filename.lower().endswith(".pdf"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Only PDF files (.pdf) are accepted.",
+        )
+
+    content_type = (payload.content_type or "application/pdf").lower()
+    if content_type not in ALLOWED_CONTENT_TYPES:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Unsupported content type '{content_type}'. Please upload a PDF.",
+        )
+
+    if payload.size_bytes > settings.max_upload_size_bytes:
+        raise HTTPException(
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+            detail=f"File exceeds the {settings.max_upload_size_mb} MB upload limit.",
+        )
+
+    document_id = str(uuid.uuid4())
+    storage_path = f"{document_id}.pdf"
+    uploaded_at = datetime.now(timezone.utc).isoformat()
+
+    try:
+        signed = create_signed_upload_url(storage_path)
+        create_document_record(
+            {
+                "document_id": document_id,
+                "filename": safe_filename,
+                "storage_path": storage_path,
+                "size_bytes": int(payload.size_bytes),
+                "page_count": None,
+                "status": "pending_upload",
+                "uploaded_at": uploaded_at,
+            }
+        )
+    except SupabaseConfigurationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(exc),
+        )
+    except (SupabaseClientError, SupabaseStorageError, DocumentRepositoryError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=str(exc),
+        )
+
+    return UploadUrlResponse(
+        document_id=document_id,
+        filename=safe_filename,
+        storage_path=str(signed["path"]),
+        bucket=str(signed["bucket"]),
+        signed_url=str(signed["signed_url"]),
+        token=signed.get("token"),
+        expires_in=settings.signed_url_ttl_seconds,
+        status="pending_upload",
+        message="Upload the PDF directly to signed_url, then call /api/documents/{document_id}/confirm.",
+    )
+
+
+@router.post(
+    "/{document_id}/confirm",
+    response_model=DocumentUploadResponse,
+    summary="Confirm a direct Supabase Storage PDF upload and validate its contents",
+)
+def confirm_signed_upload(document_id: str) -> DocumentUploadResponse:
+    """Verify the uploaded object in private storage is a valid non-empty PDF."""
+    if not settings.use_supabase:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Upload confirmation requires STORAGE_BACKEND=supabase.",
+        )
+
+    try:
+        valid_id = validate_document_id(document_id)
+        record, storage_ref = _locate_document(valid_id)
+    except InvalidDocumentIdError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        )
+    except DocumentNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        )
+    except SupabaseConfigurationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(exc),
+        )
+    except (SupabaseClientError, DocumentRepositoryError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=str(exc),
+        )
+
+    storage_path = str(storage_ref)
+    try:
+        content = download_pdf_bytes(storage_path)
+    except SupabaseStorageError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Uploaded PDF could not be verified in storage. {exc}",
+        )
+
+    if len(content) > settings.max_upload_size_bytes:
+        try:
+            delete_pdf_object(storage_path)
+            delete_document_record(valid_id)
+        except Exception:
+            pass
+        raise HTTPException(
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+            detail=f"File exceeds the {settings.max_upload_size_mb} MB upload limit.",
+        )
+
+    if not content.startswith(b"%PDF-"):
+        try:
+            delete_pdf_object(storage_path)
+            delete_document_record(valid_id)
+        except Exception:
+            pass
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Uploaded object is not a valid PDF document and was removed.",
+        )
+
+    page_count = None
+    try:
+        page_count = get_pdf_page_count_bytes(content)
+    except Exception:
+        page_count = None
+
+    filename = str(record.get("filename") or f"{valid_id}.pdf")
+    try:
+        update_document_record(
+            valid_id,
+            {
+                "status": "uploaded",
+                "size_bytes": len(content),
+                "page_count": page_count,
+            },
+        )
+    except (SupabaseClientError, DocumentRepositoryError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=str(exc),
+        )
+
+    return DocumentUploadResponse(
+        document_id=valid_id,
+        filename=filename,
+        size_bytes=len(content),
+        status="uploaded",
+        message="PDF upload confirmed and verified. Ready to process and index.",
+    )
 
 
 @router.post(
@@ -115,9 +319,50 @@ async def upload_document(file: UploadFile = File(...)) -> DocumentUploadRespons
             detail="File content is not a valid PDF document.",
         )
 
-    # 5. Save using a generated UUID filename to prevent path traversal
-    settings.ensure_storage_dirs()
+    # 5. Store via Supabase private bucket (cloud mode) or UUID local file (local mode)
     document_id = str(uuid.uuid4())
+    uploaded_at = datetime.now(timezone.utc).isoformat()
+
+    if settings.use_supabase:
+        storage_path = f"{document_id}.pdf"
+        page_count = None
+        try:
+            page_count = get_pdf_page_count_bytes(content)
+        except Exception:
+            page_count = None
+        try:
+            upload_pdf_bytes(storage_path, content)
+            create_document_record(
+                {
+                    "document_id": document_id,
+                    "filename": safe_filename,
+                    "storage_path": storage_path,
+                    "size_bytes": len(content),
+                    "page_count": page_count,
+                    "status": "uploaded",
+                    "uploaded_at": uploaded_at,
+                }
+            )
+        except SupabaseConfigurationError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=str(exc),
+            )
+        except (SupabaseClientError, SupabaseStorageError, DocumentRepositoryError) as exc:
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=str(exc),
+            )
+
+        return DocumentUploadResponse(
+            document_id=document_id,
+            filename=safe_filename,
+            size_bytes=len(content),
+            status="uploaded",
+            message="PDF saved to private Supabase Storage. Ready to process and index.",
+        )
+
+    settings.ensure_storage_dirs()
     stored_path = (settings.upload_dir / f"{document_id}.pdf").resolve()
 
     if stored_path.parent != settings.upload_dir.resolve():
@@ -135,7 +380,6 @@ async def upload_document(file: UploadFile = File(...)) -> DocumentUploadRespons
     except Exception:
         page_count = None
 
-    uploaded_at = datetime.now(timezone.utc).isoformat()
     record = {
         "document_id": document_id,
         "filename": safe_filename,
@@ -183,18 +427,22 @@ async def list_documents() -> DocumentListResponse:
 
 @router.get(
     "/{document_id}/file",
-    summary="Serve an uploaded PDF file inline for preview",
+    summary="Serve an uploaded PDF file inline (local) or redirect to a signed URL (Supabase)",
     responses={
-        200: {"content": {"application/pdf": {}}},
+        200: {"content": {"application/pdf": {}, "application/json": {}}},
+        307: {"description": "Redirect to short-lived signed Supabase Storage URL"},
         400: {"description": "Invalid document_id format"},
         404: {"description": "Document or file not found"},
     },
 )
-async def get_document_file(document_id: str) -> FileResponse:
-    """Safely stream an uploaded PDF inline with strict path and header guards."""
+def get_document_file(
+    document_id: str,
+    response_format: str = Query(default="redirect", alias="format"),
+):
+    """Safely serve a PDF inline locally or via a short-lived private signed URL."""
     try:
         valid_id = validate_document_id(document_id)
-        record, stored_path = _locate_document(valid_id)
+        record, stored_ref = _locate_document(valid_id)
     except InvalidDocumentIdError as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -205,10 +453,55 @@ async def get_document_file(document_id: str) -> FileResponse:
             status_code=status.HTTP_404_NOT_FOUND,
             detail=str(exc),
         )
+    except SupabaseConfigurationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(exc),
+        )
+    except (SupabaseClientError, DocumentRepositoryError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=str(exc),
+        )
 
     safe_download_name = _sanitize_filename(str(record.get("filename") or "document.pdf"))
+
+    if settings.use_supabase:
+        try:
+            signed_url = create_signed_download_url(
+                str(stored_ref), expires_in=settings.signed_url_ttl_seconds
+            )
+        except SupabaseConfigurationError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=str(exc),
+            )
+        except (SupabaseClientError, SupabaseStorageError) as exc:
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=str(exc),
+            )
+
+        if response_format.lower() == "json":
+            payload = DocumentFileUrlResponse(
+                document_id=valid_id,
+                filename=safe_download_name,
+                signed_url=signed_url,
+                expires_in=settings.signed_url_ttl_seconds,
+            )
+            return JSONResponse(
+                content=payload.model_dump(),
+                headers={"Cache-Control": "private, no-store"},
+            )
+
+        return RedirectResponse(
+            url=signed_url,
+            status_code=status.HTTP_307_TEMPORARY_REDIRECT,
+            headers={"Cache-Control": "private, no-store"},
+        )
+
     return FileResponse(
-        path=stored_path,
+        path=stored_ref,
         media_type="application/pdf",
         headers={
             "Content-Disposition": f'inline; filename="{safe_download_name}"',
@@ -248,15 +541,25 @@ def process_uploaded_document(document_id: str) -> DocumentProcessResponse:
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=str(exc),
         )
+    except SupabaseConfigurationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(exc),
+        )
+    except (SupabaseClientError, SupabaseStorageError, DocumentRepositoryError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=str(exc),
+        )
 
 
 @router.post(
     "/{document_id}/index",
     response_model=DocumentIndexResponse,
-    summary="Embed and index an uploaded PDF document into ChromaDB",
+    summary="Embed and index an uploaded PDF document into the vector store",
 )
 def index_uploaded_document(document_id: str) -> DocumentIndexResponse:
-    """Run Phase 4 extraction, chunking, embedding generation, and vector storage."""
+    """Run extraction, chunking, embedding generation, and vector storage."""
     try:
         result = index_document(document_id)
         return DocumentIndexResponse(**result)
@@ -275,7 +578,29 @@ def index_uploaded_document(document_id: str) -> DocumentIndexResponse:
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail=str(exc),
         )
-    except (EmbeddingError, VectorStoreError) as exc:
+    except (GeminiEmbeddingConfigError, SupabaseConfigurationError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(exc),
+        )
+    except GeminiEmbeddingQuotaError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=str(exc),
+        )
+    except (GeminiEmbeddingAuthError, GeminiEmbeddingError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=str(exc),
+        )
+    except (
+        EmbeddingError,
+        VectorStoreError,
+        PgVectorStoreError,
+        SupabaseClientError,
+        SupabaseStorageError,
+        DocumentRepositoryError,
+    ) as exc:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=str(exc),
@@ -287,27 +612,74 @@ def index_uploaded_document(document_id: str) -> DocumentIndexResponse:
     response_model=DocumentDeleteResponse,
     summary="Delete a document and its vector records",
 )
-async def delete_document(document_id: str) -> DocumentDeleteResponse:
-    """Delete an uploaded PDF file, its metadata record, and any ChromaDB vectors."""
+def delete_document(document_id: str) -> DocumentDeleteResponse:
+    """Delete an uploaded PDF file, its metadata record, and any vector records."""
     # Allow only UUID-like IDs to keep path resolution completely safe.
     try:
-        uuid.UUID(document_id)
-    except ValueError:
+        valid_id = validate_document_id(document_id)
+    except InvalidDocumentIdError:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Invalid document_id format.",
         )
 
+    if settings.use_supabase:
+        try:
+            target, storage_ref = _locate_document(valid_id)
+        except DocumentNotFoundError:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Document '{valid_id}' not found.",
+            )
+        except SupabaseConfigurationError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=str(exc),
+            )
+        except (SupabaseClientError, DocumentRepositoryError) as exc:
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=str(exc),
+            )
+
+        file_deleted = False
+        try:
+            file_deleted = delete_pdf_object(str(storage_ref))
+        except Exception:
+            file_deleted = False
+
+        vectors_deleted = 0
+        try:
+            vectors_deleted = delete_document_chunks(valid_id)
+        except Exception:
+            vectors_deleted = 0
+
+        try:
+            delete_document_record(valid_id)
+        except (SupabaseClientError, DocumentRepositoryError) as exc:
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=str(exc),
+            )
+
+        return DocumentDeleteResponse(
+            document_id=valid_id,
+            filename=str(target.get("filename")),
+            file_deleted=file_deleted,
+            vectors_deleted=vectors_deleted,
+            message="Document and any associated vector records deleted.",
+        )
+
     records = _load_registry()
-    target = next((r for r in records if r.get("document_id") == document_id), None)
+    target = next((r for r in records if r.get("document_id") == valid_id), None)
     if target is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Document '{document_id}' not found.",
+            detail=f"Document '{valid_id}' not found.",
         )
 
     # Remove PDF file from disk if present
-    stored_filename = str(target.get("stored_filename") or f"{document_id}.pdf")
+    stored_filename = str(target.get("stored_filename") or f"{valid_id}.pdf")
     stored_path = (settings.upload_dir / stored_filename).resolve()
     file_deleted = False
     if stored_path.parent == settings.upload_dir.resolve() and stored_path.exists():
@@ -317,15 +689,15 @@ async def delete_document(document_id: str) -> DocumentDeleteResponse:
     # Remove associated vector records from ChromaDB (0 if not yet indexed)
     vectors_deleted = 0
     try:
-        vectors_deleted = delete_document_chunks(document_id)
+        vectors_deleted = delete_document_chunks(valid_id)
     except Exception:
         vectors_deleted = 0
 
-    remaining = [r for r in records if r.get("document_id") != document_id]
+    remaining = [r for r in records if r.get("document_id") != valid_id]
     _save_registry(remaining)
 
     return DocumentDeleteResponse(
-        document_id=document_id,
+        document_id=valid_id,
         filename=str(target.get("filename")),
         file_deleted=file_deleted,
         vectors_deleted=vectors_deleted,

@@ -88,7 +88,7 @@ export default function Documents() {
             <h2 className="page-title">Document Library</h2>
             <p className="page-subtitle">
               Upload PDFs to automatically extract text, split into chunks, and index
-              vectors into persistent ChromaDB.
+              vectors into the active vector store.
             </p>
           </div>
         </div>
@@ -252,9 +252,9 @@ export default function Documents() {
               <div className="preview-sheet-label">RAG Readiness</div>
               <p className="preview-sheet-text">
                 {previewDoc.status === 'indexed'
-                  ? 'This PDF is embedded and stored in ChromaDB. You can ask grounded questions filtered strictly to this document.'
+                  ? 'This PDF is embedded and stored in the vector store. You can ask grounded questions filtered strictly to this document.'
                   : previewDoc.status === 'processed'
-                  ? 'Text extraction and chunking are complete. Click Index to store vector embeddings in ChromaDB.'
+                  ? 'Text extraction and chunking are complete. Click Index to store vector embeddings for semantic search.'
                   : previewDoc.status === 'uploaded'
                   ? 'File is saved on the FastAPI backend. Click Process to extract text and chunk it, then Index to enable search.'
                   : 'No selectable text was found in this PDF (it may contain blank pages or scanned images).'}
@@ -306,7 +306,7 @@ export default function Documents() {
                   }}
                 >
                   <Database size={15} />
-                  <span>Index in ChromaDB</span>
+                  <span>Index Vectors</span>
                 </button>
               )}
               {previewDoc.status === 'indexed' && (
@@ -338,7 +338,7 @@ export default function Documents() {
         title="Delete Document?"
         description={
           pendingDeleteDoc
-            ? `This will permanently delete “${pendingDeleteDoc.name}” from the backend and remove its associated vectors from ChromaDB.`
+            ? `This will permanently delete “${pendingDeleteDoc.name}” from the backend and remove its associated vectors from the vector store.`
             : ''
         }
         confirmLabel="Delete Permanently"

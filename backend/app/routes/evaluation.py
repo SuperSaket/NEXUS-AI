@@ -12,6 +12,8 @@ from typing import Dict, List
 from fastapi import APIRouter, HTTPException, status
 
 from app.config import settings
+from app.db.pgvector_store import PgVectorStoreError
+from app.db.supabase_client import SupabaseClientError, SupabaseConfigurationError
 from app.models.schemas import (
     EvaluationDocumentStats,
     EvaluationStatsResponse,
@@ -19,15 +21,21 @@ from app.models.schemas import (
     RetrievalEvalResponse,
     RetrievalEvalResult,
 )
-from app.services.chat_service import MIN_RELEVANCE_SCORE
 from app.services.document_processing_service import load_registry
-from app.vectorstore.chroma_store import (
-    VectorStoreError,
-    _db_exists,
-    get_collection,
+from app.services.storage_provider import (
+    active_collection_name,
+    active_embedding_model,
+    generate_query_embedding,
+    get_all_chunk_metadatas,
+    get_vector_storage_bytes,
     search_similar_chunks,
 )
-from app.vectorstore.embeddings import EmbeddingError, generate_query_embedding
+from app.vectorstore.chroma_store import VectorStoreError
+from app.vectorstore.embeddings import EmbeddingError
+from app.vectorstore.gemini_embeddings import (
+    GeminiEmbeddingError,
+    GeminiEmbeddingQuotaError,
+)
 
 router = APIRouter(prefix="/api/evaluation", tags=["Evaluation"])
 
@@ -53,24 +61,22 @@ def get_evaluation_stats() -> EvaluationStatsResponse:
     total_vectors = 0
     total_indexed_words = 0
 
-    if _db_exists():
-        try:
-            collection = get_collection()
-            data = collection.get(include=["metadatas"])
-            for meta in data.get("metadatas") or []:
-                if not meta:
-                    continue
-                doc_id = str(meta.get("document_id") or "")
-                wc = int(meta.get("word_count") or 0)
-                vector_counts[doc_id] = vector_counts.get(doc_id, 0) + 1
-                word_totals[doc_id] = word_totals.get(doc_id, 0) + wc
-                total_vectors += 1
-                total_indexed_words += wc
-        except Exception as exc:
-            raise HTTPException(
-                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail=f"Failed to read ChromaDB statistics ({type(exc).__name__}).",
-            ) from exc
+    try:
+        metadatas = get_all_chunk_metadatas()
+        for meta in metadatas:
+            if not meta:
+                continue
+            doc_id = str(meta.get("document_id") or "")
+            wc = int(meta.get("word_count") or 0)
+            vector_counts[doc_id] = vector_counts.get(doc_id, 0) + 1
+            word_totals[doc_id] = word_totals.get(doc_id, 0) + wc
+            total_vectors += 1
+            total_indexed_words += wc
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to read vector store statistics ({type(exc).__name__}).",
+        ) from exc
 
     uploads_storage_bytes = 0
     indexed_documents = 0
@@ -111,7 +117,10 @@ def get_evaluation_stats() -> EvaluationStatsResponse:
             )
         )
 
-    chroma_storage_bytes = _safe_file_size(settings.chroma_dir / "chroma.sqlite3")
+    try:
+        chroma_storage_bytes = get_vector_storage_bytes()
+    except Exception:
+        chroma_storage_bytes = 0
     global_avg_words = (
         round(total_indexed_words / total_vectors, 1) if total_vectors > 0 else 0.0
     )
@@ -127,13 +136,13 @@ def get_evaluation_stats() -> EvaluationStatsResponse:
         avg_words_per_chunk=global_avg_words,
         uploads_storage_bytes=uploads_storage_bytes,
         chroma_storage_bytes=chroma_storage_bytes,
-        collection_name=settings.chroma_collection_name,
-        embedding_model=settings.embedding_model,
+        collection_name=active_collection_name(),
+        embedding_model=active_embedding_model(),
         gemini_model=settings.gemini_model,
         gemini_configured=settings.gemini_configured,
         chunk_size_words=settings.chunk_size,
         chunk_overlap_words=settings.chunk_overlap,
-        min_relevance_score=MIN_RELEVANCE_SCORE,
+        min_relevance_score=settings.min_relevance_score,
         per_document=per_document,
     )
 
@@ -153,6 +162,8 @@ def run_retrieval_evaluation(
     total_latency_ms = 0.0
     passed_cases = 0
 
+    threshold = settings.min_relevance_score
+
     for case in payload.cases:
         question = case.question.strip()
         if not question:
@@ -165,7 +176,23 @@ def run_retrieval_evaluation(
         try:
             q_vec = generate_query_embedding(question)
             matches = search_similar_chunks(query_embedding=q_vec, top_k=payload.top_k)
-        except (EmbeddingError, VectorStoreError) as exc:
+        except GeminiEmbeddingQuotaError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail=str(exc),
+            ) from exc
+        except SupabaseConfigurationError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=str(exc),
+            ) from exc
+        except (
+            EmbeddingError,
+            GeminiEmbeddingError,
+            VectorStoreError,
+            PgVectorStoreError,
+            SupabaseClientError,
+        ) as exc:
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                 detail=str(exc),
@@ -181,7 +208,7 @@ def run_retrieval_evaluation(
         top_doc_id = str(meta.get("document_id")) if top else None
         top_page = int(meta.get("page_number")) if top and meta.get("page_number") is not None else None
         top_chunk_id = str(top.get("chunk_id")) if top else None
-        cleared_gate = top_score >= MIN_RELEVANCE_SCORE
+        cleared_gate = top_score >= threshold
 
         if case.should_find:
             relevant_scores.append(top_score)
@@ -245,6 +272,6 @@ def run_retrieval_evaluation(
         avg_latency_ms=avg_latency,
         avg_relevant_score=avg_rel,
         avg_irrelevant_score=avg_irrel,
-        min_relevance_score=MIN_RELEVANCE_SCORE,
+        min_relevance_score=threshold,
         results=results,
     )

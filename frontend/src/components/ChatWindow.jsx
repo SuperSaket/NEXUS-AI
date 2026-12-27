@@ -32,7 +32,7 @@ export default function ChatWindow({
           </div>
           <h2 className="chat-welcome-title">What would you like to explore?</h2>
           <p className="chat-welcome-subtitle">
-            Ask questions across your indexed PDFs. Answers are generated using ChromaDB
+            Ask questions across your indexed PDFs. Answers are generated using vector
             retrieval and Google Gemini with real page citations.
           </p>
 

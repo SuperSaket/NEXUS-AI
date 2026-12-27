@@ -18,8 +18,18 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 from app.config import settings
+from app.db.document_repository import (
+    get_document_record,
+    list_document_records,
+    update_document_record,
+)
 from app.ingestion.chunker import chunk_document_pages
-from app.ingestion.pdf_extractor import PDFExtractionError, extract_pdf_document
+from app.ingestion.pdf_extractor import (
+    PDFExtractionError,
+    extract_pdf_bytes,
+    extract_pdf_document,
+)
+from app.storage.supabase_storage import download_pdf_bytes
 
 _registry_lock = threading.RLock()
 
@@ -42,7 +52,10 @@ def validate_document_id(document_id: str) -> str:
 
 
 def load_registry() -> List[Dict[str, object]]:
-    """Load uploaded document metadata thread-safely from storage/documents_registry.json."""
+    """Load document metadata from Supabase (cloud mode) or local JSON registry."""
+    if settings.use_supabase:
+        return list_document_records()
+
     with _registry_lock:
         if not settings.registry_path.exists():
             return []
@@ -54,7 +67,10 @@ def load_registry() -> List[Dict[str, object]]:
 
 
 def save_registry(records: List[Dict[str, object]]) -> None:
-    """Atomically persist document metadata to prevent partial/corrupted writes."""
+    """Atomically persist document metadata locally (unused in Supabase mode)."""
+    if settings.use_supabase:
+        return
+
     with _registry_lock:
         settings.ensure_storage_dirs()
         tmp_path: Path = settings.registry_path.with_suffix(".json.tmp")
@@ -63,7 +79,11 @@ def save_registry(records: List[Dict[str, object]]) -> None:
 
 
 def _update_registry_record(document_id: str, updates: Dict[str, object]) -> None:
-    """Merge status/processing metadata updates atomically under the registry lock."""
+    """Merge status/processing metadata updates in Supabase or the local JSON registry."""
+    if settings.use_supabase:
+        update_document_record(document_id, updates)
+        return
+
     with _registry_lock:
         records = load_registry()
         updated = False
@@ -77,7 +97,14 @@ def _update_registry_record(document_id: str, updates: Dict[str, object]) -> Non
 
 
 def _locate_document(document_id: str) -> Tuple[Dict[str, object], object]:
-    """Locate both registry metadata and safe on-disk PDF path."""
+    """Locate document metadata and either local PDF path or cloud storage key."""
+    if settings.use_supabase:
+        target = get_document_record(document_id)
+        if target is None:
+            raise DocumentNotFoundError(f"Document '{document_id}' not found.")
+        storage_path = str(target.get("storage_path") or f"{document_id}.pdf")
+        return target, storage_path
+
     records = load_registry()
     target = next((r for r in records if r.get("document_id") == document_id), None)
     if target is None:
@@ -106,8 +133,8 @@ def extract_and_chunk_document(
     lightweight `summary` dictionary without the full extracted text.
     """
     valid_id = validate_document_id(document_id)
-    record, stored_path = _locate_document(valid_id)
-    filename = str(record.get("filename", stored_path.name))
+    record, stored_ref = _locate_document(valid_id)
+    filename = str(record.get("filename", f"{valid_id}.pdf"))
 
     effective_size = chunk_size if chunk_size is not None else settings.chunk_size
     effective_overlap = (
@@ -115,7 +142,11 @@ def extract_and_chunk_document(
     )
 
     try:
-        extraction = extract_pdf_document(stored_path)
+        if settings.use_supabase:
+            pdf_bytes = download_pdf_bytes(str(stored_ref))
+            extraction = extract_pdf_bytes(pdf_bytes)
+        else:
+            extraction = extract_pdf_document(stored_ref)
         chunks = chunk_document_pages(
             pages=extraction["pages"],
             document_id=valid_id,
@@ -149,7 +180,7 @@ def extract_and_chunk_document(
         processing_status = "processed"
         message = (
             "PDF text extracted and chunked successfully. "
-            "Embedding generation and ChromaDB indexing will run in Phase 4."
+            "Ready for embedding generation and vector indexing."
         )
 
     _update_registry_record(

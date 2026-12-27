@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   AlertCircle,
@@ -12,11 +12,11 @@ import MainLayout from '../layouts/MainLayout';
 import PdfViewerModal from '../components/PdfViewerModal';
 import { useAppContext } from '../context/AppContext';
 import { useChat } from '../hooks/useChat';
-import { searchDocuments } from '../services/api';
+import { getEvaluationStats, searchDocuments } from '../services/api';
 
 /**
  * Direct Semantic Search page powered by existing POST /api/search.
- * Lets users inspect raw ChromaDB vector retrieval rankings, distances,
+ * Lets users inspect raw vector retrieval rankings, distances,
  * similarity scores, and jump directly to matching PDF pages.
  */
 export default function Search() {
@@ -33,6 +33,23 @@ export default function Search() {
   const [error, setError] = useState('');
   const [response, setResponse] = useState(null);
   const [viewerHit, setViewerHit] = useState(null);
+  const [minRelevanceScore, setMinRelevanceScore] = useState(null);
+
+  useEffect(() => {
+    let active = true;
+    getEvaluationStats()
+      .then((stats) => {
+        if (active && typeof stats?.min_relevance_score === 'number') {
+          setMinRelevanceScore(stats.min_relevance_score);
+        }
+      })
+      .catch(() => {
+        // Leave null so badges fall back gracefully to neutral styling
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const handleSearch = async (event) => {
     event.preventDefault();
@@ -68,8 +85,8 @@ export default function Search() {
           <div>
             <h2 className="page-title">Semantic Search</h2>
             <p className="page-subtitle">
-              Query ChromaDB directly using Sentence Transformers embeddings — no Gemini
-              quota used.
+              Search indexed PDF chunks by semantic meaning using the active embedding
+              model and vector store.
             </p>
           </div>
         </div>
@@ -158,14 +175,14 @@ export default function Search() {
               <p>
                 {indexedDocs.length === 0
                   ? 'No indexed documents yet. Upload and index a PDF in My Documents first.'
-                  : 'Enter a phrase or question above to retrieve the closest vector chunks from ChromaDB.'}
+                  : 'Enter a phrase or question above to retrieve the closest matching document chunks.'}
               </p>
             </div>
           )}
 
           {isSearching && (
             <div className="docs-empty">
-              <p>Generating query embedding and searching ChromaDB…</p>
+              <p>Generating query embedding and searching the vector store…</p>
             </div>
           )}
 
@@ -198,7 +215,9 @@ export default function Search() {
                       <div className="search-score-group">
                         <span
                           className={`pill ${
-                            hit.score >= 0.15 ? 'pill-success' : 'pill-neutral'
+                            minRelevanceScore != null && hit.score >= minRelevanceScore
+                              ? 'pill-success'
+                              : 'pill-neutral'
                           }`}
                         >
                           {Math.round(hit.score * 100)}% similarity

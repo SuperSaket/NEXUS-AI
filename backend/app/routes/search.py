@@ -2,13 +2,22 @@
 
 from fastapi import APIRouter, HTTPException, status
 
+from app.db.pgvector_store import PgVectorStoreError
+from app.db.supabase_client import SupabaseClientError, SupabaseConfigurationError
 from app.models.schemas import SearchRequest, SearchResponse, SearchResultItem
 from app.services.document_processing_service import (
     InvalidDocumentIdError,
     validate_document_id,
 )
-from app.vectorstore.chroma_store import VectorStoreError, search_similar_chunks
-from app.vectorstore.embeddings import EmbeddingError, generate_query_embedding
+from app.services.storage_provider import generate_query_embedding, search_similar_chunks
+from app.vectorstore.chroma_store import VectorStoreError
+from app.vectorstore.embeddings import EmbeddingError
+from app.vectorstore.gemini_embeddings import (
+    GeminiEmbeddingAuthError,
+    GeminiEmbeddingConfigError,
+    GeminiEmbeddingError,
+    GeminiEmbeddingQuotaError,
+)
 
 router = APIRouter(prefix="/api", tags=["Search"])
 
@@ -51,7 +60,27 @@ def semantic_search(payload: SearchRequest) -> SearchResponse:
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=str(exc),
         )
-    except (EmbeddingError, VectorStoreError) as exc:
+    except (GeminiEmbeddingConfigError, SupabaseConfigurationError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(exc),
+        )
+    except GeminiEmbeddingQuotaError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=str(exc),
+        )
+    except (GeminiEmbeddingAuthError, GeminiEmbeddingError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=str(exc),
+        )
+    except (
+        EmbeddingError,
+        VectorStoreError,
+        PgVectorStoreError,
+        SupabaseClientError,
+    ) as exc:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=str(exc),

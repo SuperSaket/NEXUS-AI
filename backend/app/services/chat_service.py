@@ -14,22 +14,24 @@ Pipeline:
 import re
 from typing import Dict, List, Optional, Tuple
 
+from app.config import settings
 from app.models.schemas import ChatRequest, ChatResponse, SourceCitation
 from app.services.document_processing_service import validate_document_id
 from app.services.llm_service import gemini_service
-from app.vectorstore.chroma_store import (
+from app.services.storage_provider import (
     count_document_chunks,
+    generate_query_embedding,
     get_first_page_chunk,
     list_indexed_documents,
     search_similar_chunks,
 )
-from app.vectorstore.embeddings import generate_query_embedding
 
 DEFAULT_EXCERPT_CHARS = 280
 # Conservative floor so obviously unrelated queries return no sources without
 # spending Gemini quota, while still keeping legitimate technical matches (e.g.
-# "beta zero intercept" scored ~0.27 on ASSIGNMENT.pdf).
-MIN_RELEVANCE_SCORE = 0.15
+# "beta zero intercept" scored ~0.27 on ASSIGNMENT.pdf). Configurable via
+# MIN_RELEVANCE_SCORE so it can be recalibrated for gemini-embedding-001.
+MIN_RELEVANCE_SCORE = settings.min_relevance_score
 MAX_MULTI_DOC_CONTEXT_CHUNKS = 12
 MAX_MULTI_DOCS = 6
 
@@ -236,11 +238,13 @@ def handle_chat_request(request: ChatRequest) -> ChatResponse:
 
     query_embedding = generate_query_embedding(question)
 
+    threshold = settings.min_relevance_score
+
     # 3. Retrieve context chunks:
-    #    - Single doc filter (and no other mentions): standard search + strict 0.15 floor.
+    #    - Single doc filter (and no other mentions): standard search + strict floor.
     #    - Multi-doc overview/compare OR explicit filename mention(s): balanced per-doc
     #      retrieval including Page 1 overview chunks so no PDF gets crowded out.
-    #    - General question across 2+ docs: balanced per-doc retrieval + strict 0.15 floor
+    #    - General question across 2+ docs: balanced per-doc retrieval + strict floor
     #      so unrelated queries (e.g. FIFA World Cup) still short-circuit cleanly.
     if is_multi_overview:
         matches = _retrieve_balanced_context(
@@ -260,7 +264,7 @@ def handle_chat_request(request: ChatRequest) -> ChatResponse:
             document_ids=document_ids,
         )
         global_relevant = [
-            m for m in global_matches if float(m.get("score") or 0.0) >= MIN_RELEVANCE_SCORE
+            m for m in global_matches if float(m.get("score") or 0.0) >= threshold
         ]
         mentioned_matches = _retrieve_balanced_context(
             query_embedding=query_embedding,
@@ -281,7 +285,7 @@ def handle_chat_request(request: ChatRequest) -> ChatResponse:
             include_first_page=False,
         )
         relevant_matches = [
-            m for m in matches if float(m.get("score") or 0.0) >= MIN_RELEVANCE_SCORE
+            m for m in matches if float(m.get("score") or 0.0) >= threshold
         ]
         retrieval_mode = "balanced_multi_doc"
     else:
@@ -291,7 +295,7 @@ def handle_chat_request(request: ChatRequest) -> ChatResponse:
             document_ids=document_ids,
         )
         relevant_matches = [
-            m for m in matches if float(m.get("score") or 0.0) >= MIN_RELEVANCE_SCORE
+            m for m in matches if float(m.get("score") or 0.0) >= threshold
         ]
         retrieval_mode = "single_doc"
 
@@ -326,7 +330,7 @@ def handle_chat_request(request: ChatRequest) -> ChatResponse:
             document_ids=document_ids,
             note=(
                 f"Filtered out {len(matches)} low-relevance chunk(s) below "
-                f"score {MIN_RELEVANCE_SCORE}. No Gemini API call was made."
+                f"score {threshold}. No Gemini API call was made."
             ),
         )
 

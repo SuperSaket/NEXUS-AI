@@ -1,10 +1,13 @@
 import { useCallback, useState } from 'react';
 import { useAppContext } from '../context/AppContext';
 import {
+  confirmDocumentUpload as confirmDocumentUploadApi,
   deleteDocument as deleteDocumentApi,
   indexDocument as indexDocumentApi,
   processDocument as processDocumentApi,
+  requestUploadUrl as requestUploadUrlApi,
   uploadDocument as uploadDocumentApi,
+  uploadFileToSignedUrl,
 } from '../services/api';
 
 /**
@@ -79,15 +82,52 @@ export function useDocuments() {
         ]);
 
         let activeId = tempId;
+        let createdPendingId = null;
         try {
-          // Step 1: Upload PDF to backend
-          const uploaded = await uploadDocumentApi(file);
-          activeId = uploaded.document_id;
-          setBusy(activeId, true);
+          // Step 1: Prefer direct signed upload (request URL -> PUT -> confirm).
+          // Fall back automatically to legacy /upload when backend runs in local mode (503).
+          let uploaded = null;
+          try {
+            const signed = await requestUploadUrlApi({
+              filename: file.name,
+              sizeBytes: file.size,
+              contentType: file.type || 'application/pdf',
+            });
+            createdPendingId = signed.document_id;
+            activeId = signed.document_id;
+
+            setDocuments((prev) =>
+              prev.map((doc) =>
+                doc.id === tempId
+                  ? {
+                      ...doc,
+                      id: activeId,
+                      name: signed.filename || file.name,
+                      status: 'uploading',
+                      progress: 32,
+                    }
+                  : doc
+              )
+            );
+            setBusy(activeId, true);
+
+            await uploadFileToSignedUrl(signed.signed_url, file);
+            uploaded = await confirmDocumentUploadApi(activeId);
+            createdPendingId = null;
+          } catch (signedErr) {
+            if (signedErr?.status === 503 && !createdPendingId) {
+              // Backend is in local mode (STORAGE_BACKEND=local) -> use existing upload API
+              uploaded = await uploadDocumentApi(file);
+              activeId = uploaded.document_id;
+              setBusy(activeId, true);
+            } else {
+              throw signedErr;
+            }
+          }
 
           setDocuments((prev) =>
             prev.map((doc) =>
-              doc.id === tempId
+              doc.id === tempId || doc.id === activeId
                 ? {
                     ...doc,
                     id: activeId,
@@ -116,7 +156,7 @@ export function useDocuments() {
             )
           );
 
-          // Step 3: Embed & store in ChromaDB
+          // Step 3: Embed & store in active vector store (pgvector or ChromaDB)
           const indexed = await indexDocumentApi(activeId);
           setDocuments((prev) =>
             prev.map((doc) =>
@@ -145,9 +185,18 @@ export function useDocuments() {
             }).`
           );
         } catch (err) {
+          if (createdPendingId) {
+            try {
+              await deleteDocumentApi(createdPendingId);
+            } catch {
+              // Best-effort cleanup of abandoned pending_upload record
+            }
+          }
           const message = err.message || `Failed to process ${file.name}.`;
           setActionError(message);
-          setDocuments((prev) => prev.filter((doc) => doc.id !== tempId));
+          setDocuments((prev) =>
+            prev.filter((doc) => doc.id !== tempId && doc.id !== createdPendingId)
+          );
           await refreshDocuments();
         } finally {
           setBusy(activeId, false);
@@ -234,10 +283,10 @@ export function useDocuments() {
         logActivity(
           'index',
           `Indexed ${indexed.filename}`,
-          `${indexed.indexed_chunks} vector chunk(s) in ChromaDB`
+          `${indexed.indexed_chunks} vector chunk(s) stored`
         );
         setActionNotice(
-          `Indexed “${indexed.filename}” (${indexed.indexed_chunks} chunk(s) stored in ChromaDB).`
+          `Indexed “${indexed.filename}” (${indexed.indexed_chunks} chunk(s) stored in vector store).`
         );
         await refreshDocuments();
       } catch (err) {

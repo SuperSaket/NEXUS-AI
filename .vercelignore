@@ -1,0 +1,54 @@
+# Secrets & local environment files (NEVER upload!)
+.env
+.env.*
+backend/.env
+backend/.env.*
+frontend/.env
+frontend/.env.*
+*.pem
+*.key
+credentials.json
+secrets/
+
+# Local virtual environments & Python caches
+.venv/
+venv/
+env/
+backend/.venv/
+backend/venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Local PDFs, ChromaDB & document registry (cloud uses Supabase!)
+backend/storage/
+*.pdf
+*.sqlite3
+*.sqlite3-journal
+*.db
+documents_registry.json
+documents_registry.json.tmp
+
+# Frontend, notebooks & test suites (not needed by FastAPI serverless function)
+frontend/
+node_modules/
+notebooks/
+.ipynb_checkpoints/
+backend/tests/
+backend/requirements.txt
+
+# Git, docs, logs & OS files
+.git/
+.gitignore
+README.md
+logs/
+*.log
+*.tmp
+*.bak
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini

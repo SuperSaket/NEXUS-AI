@@ -37,11 +37,29 @@ class Settings:
         )
     )
 
+    # Active backend storage/vector/embedding provider ("local" or "supabase").
+    storage_backend: str = os.getenv("STORAGE_BACKEND", "local").strip().lower()
+
     # Google Gemini configuration (never sent to frontend responses).
     gemini_api_key: str = os.getenv("GEMINI_API_KEY", "").strip()
     gemini_model: str = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
+    gemini_embedding_model: str = os.getenv(
+        "GEMINI_EMBEDDING_MODEL", "gemini-embedding-001"
+    ).strip()
+    embedding_dimensions: int = int(os.getenv("EMBEDDING_DIMENSIONS", "768"))
 
-    # Embeddings & ChromaDB configuration.
+    # Supabase configuration (service role key is strictly backend-only).
+    supabase_url: str = os.getenv("SUPABASE_URL", "").strip()
+    supabase_service_role_key: str = os.getenv("SUPABASE_SERVICE_ROLE_KEY", "").strip()
+    supabase_storage_bucket: str = os.getenv(
+        "SUPABASE_STORAGE_BUCKET", "nexus-pdfs"
+    ).strip()
+    signed_url_ttl_seconds: int = int(os.getenv("SIGNED_URL_TTL_SECONDS", "300"))
+
+    # Retrieval gating threshold (recalibrate when switching embedding models).
+    min_relevance_score: float = float(os.getenv("MIN_RELEVANCE_SCORE", "0.15"))
+
+    # Embeddings & ChromaDB configuration (legacy local stack kept until cutover).
     embedding_model: str = os.getenv(
         "EMBEDDING_MODEL", "sentence-transformers/all-MiniLM-L6-v2"
     ).strip()
@@ -68,6 +86,16 @@ class Settings:
     def gemini_configured(self) -> bool:
         """Boolean indicator only; never expose the API key itself."""
         return bool(self.gemini_api_key)
+
+    @property
+    def supabase_configured(self) -> bool:
+        """Boolean indicator only; never expose Supabase credentials."""
+        return bool(self.supabase_url and self.supabase_service_role_key)
+
+    @property
+    def use_supabase(self) -> bool:
+        """Return True when Supabase Storage, Postgres, and pgvector are active."""
+        return (self.storage_backend or "local").strip().lower() == "supabase"
 
     def ensure_storage_dirs(self) -> None:
         """Guarantee that local upload and vector storage directories exist."""

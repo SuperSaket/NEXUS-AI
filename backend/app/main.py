@@ -12,8 +12,9 @@ from app.routes import chat, documents, evaluation, health, search
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    """Ensure local storage folders exist before handling requests."""
-    settings.ensure_storage_dirs()
+    """Ensure local storage folders exist before handling requests (local mode only)."""
+    if not settings.use_supabase:
+        settings.ensure_storage_dirs()
     yield
 
 

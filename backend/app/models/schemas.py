@@ -32,6 +32,31 @@ class DocumentUploadResponse(BaseModel):
     message: str
 
 
+class UploadUrlRequest(BaseModel):
+    filename: str = Field(..., min_length=1, max_length=255)
+    size_bytes: int = Field(..., gt=0)
+    content_type: Optional[str] = Field(default="application/pdf")
+
+
+class UploadUrlResponse(BaseModel):
+    document_id: str
+    filename: str
+    storage_path: str
+    bucket: str
+    signed_url: str
+    token: Optional[str] = None
+    expires_in: int
+    status: str
+    message: str
+
+
+class DocumentFileUrlResponse(BaseModel):
+    document_id: str
+    filename: str
+    signed_url: str
+    expires_in: int
+
+
 class DocumentListResponse(BaseModel):
     documents: List[DocumentInfo]
     total: int

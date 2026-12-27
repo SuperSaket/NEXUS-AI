@@ -1,10 +1,21 @@
-import { useEffect, useState } from 'react';
-import { ChevronLeft, ChevronRight, ExternalLink, FileText, X } from 'lucide-react';
-import { getDocumentFileUrl } from '../services/api';
+import { useCallback, useEffect, useState } from 'react';
+import {
+  AlertCircle,
+  ChevronLeft,
+  ChevronRight,
+  ExternalLink,
+  FileText,
+  Loader2,
+  RefreshCw,
+  X,
+} from 'lucide-react';
+import { getDocumentSignedUrl, withPdfPageFragment } from '../services/api';
 
 /**
  * In-app PDF preview modal with direct page navigation and optional
- * citation excerpt header. Uses the backend's safe inline PDF endpoint.
+ * citation excerpt header. Fetches a short-lived signed URL via `?format=json`
+ * in Supabase mode (falling back cleanly to inline URL in local mode) so
+ * `#page=N` fragments are preserved across browsers.
  */
 export default function PdfViewerModal({
   open,
@@ -17,14 +28,40 @@ export default function PdfViewerModal({
 }) {
   const [page, setPage] = useState(Math.max(1, Number(initialPage) || 1));
   const [pageInput, setPageInput] = useState(String(Math.max(1, Number(initialPage) || 1)));
+  const [baseUrl, setBaseUrl] = useState('');
+  const [loadingUrl, setLoadingUrl] = useState(false);
+  const [urlError, setUrlError] = useState('');
+
+  const fetchPreviewUrl = useCallback(async (docId, signal) => {
+    setLoadingUrl(true);
+    setUrlError('');
+    setBaseUrl('');
+    try {
+      const info = await getDocumentSignedUrl(docId, { signal });
+      if (!signal?.aborted) {
+        setBaseUrl(info.url);
+      }
+    } catch (err) {
+      if (err?.name !== 'AbortError' && !signal?.aborted) {
+        setUrlError(err.message || 'Unable to load PDF preview URL.');
+      }
+    } finally {
+      if (!signal?.aborted) {
+        setLoadingUrl(false);
+      }
+    }
+  }, []);
 
   useEffect(() => {
-    if (open) {
-      const next = Math.max(1, Number(initialPage) || 1);
-      setPage(next);
-      setPageInput(String(next));
-    }
-  }, [open, documentId, initialPage]);
+    if (!open || !documentId) return undefined;
+    const next = Math.max(1, Number(initialPage) || 1);
+    setPage(next);
+    setPageInput(String(next));
+
+    const controller = new AbortController();
+    fetchPreviewUrl(documentId, controller.signal);
+    return () => controller.abort();
+  }, [open, documentId, initialPage, fetchPreviewUrl]);
 
   useEffect(() => {
     if (!open) return undefined;
@@ -38,7 +75,7 @@ export default function PdfViewerModal({
   if (!open || !documentId) return null;
 
   const maxPage = totalPages && totalPages > 0 ? totalPages : null;
-  const pdfUrl = getDocumentFileUrl(documentId, page);
+  const pdfUrl = baseUrl ? withPdfPageFragment(baseUrl, page) : '';
 
   const goToPage = (target) => {
     const parsed = Math.max(1, Number(target) || 1);
@@ -112,16 +149,28 @@ export default function PdfViewerModal({
               <ChevronRight size={17} />
             </button>
 
-            <a
-              href={pdfUrl}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="icon-btn"
-              aria-label="Open PDF in new tab"
-              title="Open in new tab"
-            >
-              <ExternalLink size={16} />
-            </a>
+            {pdfUrl ? (
+              <a
+                href={pdfUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="icon-btn"
+                aria-label="Open PDF in new tab"
+                title="Open in new tab"
+              >
+                <ExternalLink size={16} />
+              </a>
+            ) : (
+              <button
+                type="button"
+                className="icon-btn"
+                disabled
+                aria-label="Open PDF in new tab"
+                title="Preview loading"
+              >
+                <ExternalLink size={16} />
+              </button>
+            )}
 
             <button
               type="button"
@@ -143,12 +192,47 @@ export default function PdfViewerModal({
         )}
 
         <div className="pdf-frame-wrap">
-          <iframe
-            key={`${documentId}-p${page}`}
-            src={pdfUrl}
-            title={`${filename} — Page ${page}`}
-            className="pdf-frame"
-          />
+          {loadingUrl ? (
+            <div className="docs-empty" style={{ margin: 'auto' }}>
+              <p style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+                <Loader2 size={16} className="chat-spin-icon" />
+                Loading secure PDF preview…
+              </p>
+            </div>
+          ) : urlError ? (
+            <div className="docs-empty" style={{ margin: 'auto' }}>
+              <p
+                role="alert"
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 8,
+                  color: 'var(--danger)',
+                  marginBottom: 12,
+                }}
+              >
+                <AlertCircle size={16} />
+                {urlError}
+              </p>
+              <div>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={() => fetchPreviewUrl(documentId)}
+                >
+                  <RefreshCw size={14} />
+                  <span>Retry Preview</span>
+                </button>
+              </div>
+            </div>
+          ) : pdfUrl ? (
+            <iframe
+              key={`${documentId}-p${page}-${baseUrl}`}
+              src={pdfUrl}
+              title={`${filename} — Page ${page}`}
+              className="pdf-frame"
+            />
+          ) : null}
         </div>
       </div>
     </div>

@@ -1,0 +1,19 @@
+# NEXUS AI — Slim Production Requirements for Vercel Hobby Python Functions
+# Installed automatically by Vercel when Root Directory is the repository root.
+# Local development (ChromaDB + Sentence Transformers) continues to use
+# backend/requirements.txt untouched.
+
+# Core FastAPI framework & validation
+fastapi>=0.115.0,<1.0.0
+python-multipart>=0.0.12,<1.0.0
+pydantic>=2.11.7,<3.0.0
+python-dotenv>=1.0.1,<2.0.0
+
+# Google Gemini official SDK (chat generation + gemini-embedding-001)
+google-genai>=1.0.0,<2.0.0
+
+# In-memory PDF text extraction
+PyMuPDF>=1.24.0,<2.0.0
+
+# Supabase cloud PostgreSQL, pgvector RPC & private Storage
+supabase>=2.34.0,<3.0.0
