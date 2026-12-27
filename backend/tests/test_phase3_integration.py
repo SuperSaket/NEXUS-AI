@@ -183,7 +183,7 @@ class TestPhase3SupabaseBackendIntegration(unittest.TestCase):
 
         self.assertEqual(r_bad.status_code, 400)
         mock_del_obj.assert_called_once_with(f"{DOC_ID}.pdf")
-        mock_del_row.assert_called_once_with(DOC_ID)
+        mock_del_row.assert_called_once_with(DOC_ID, owner_id=None)
 
     def test_signed_file_preview_redirect_and_json(self) -> None:
         record = {
@@ -231,7 +231,7 @@ class TestPhase3SupabaseBackendIntegration(unittest.TestCase):
             return_value=sample_pdf,
         ), patch(
             "app.services.document_processing_service.update_document_record",
-            side_effect=lambda doc_id, upd: updates.append((doc_id, upd)),
+            side_effect=lambda doc_id, upd, owner_id=None: updates.append((doc_id, upd)),
         ), patch(
             "app.services.storage_provider.gemini_embeddings.generate_gemini_embeddings",
             return_value=[_unit_vec()],
@@ -379,7 +379,7 @@ class TestPhase3SupabaseBackendIntegration(unittest.TestCase):
         self.assertEqual(r_del.json()["vectors_deleted"], 12)
         mock_del_obj.assert_called_once_with(f"{DOC_ID}.pdf")
         mock_del_vecs.assert_called_once_with(DOC_ID)
-        mock_del_row.assert_called_once_with(DOC_ID)
+        mock_del_row.assert_called_once_with(DOC_ID, owner_id=None)
 
 
 if __name__ == "__main__":

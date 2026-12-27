@@ -51,10 +51,10 @@ def validate_document_id(document_id: str) -> str:
         raise InvalidDocumentIdError("Invalid document_id format.") from exc
 
 
-def load_registry() -> List[Dict[str, object]]:
-    """Load document metadata from Supabase (cloud mode) or local JSON registry."""
+def load_registry(owner_id: Optional[str] = None) -> List[Dict[str, object]]:
+    """Load document metadata from Supabase (cloud mode, scoped by owner_id) or local JSON."""
     if settings.use_supabase:
-        return list_document_records()
+        return list_document_records(owner_id=owner_id)
 
     with _registry_lock:
         if not settings.registry_path.exists():
@@ -78,10 +78,14 @@ def save_registry(records: List[Dict[str, object]]) -> None:
         os.replace(tmp_path, settings.registry_path)
 
 
-def _update_registry_record(document_id: str, updates: Dict[str, object]) -> None:
+def _update_registry_record(
+    document_id: str,
+    updates: Dict[str, object],
+    owner_id: Optional[str] = None,
+) -> None:
     """Merge status/processing metadata updates in Supabase or the local JSON registry."""
     if settings.use_supabase:
-        update_document_record(document_id, updates)
+        update_document_record(document_id, updates, owner_id=owner_id)
         return
 
     with _registry_lock:
@@ -96,10 +100,13 @@ def _update_registry_record(document_id: str, updates: Dict[str, object]) -> Non
             save_registry(records)
 
 
-def _locate_document(document_id: str) -> Tuple[Dict[str, object], object]:
-    """Locate document metadata and either local PDF path or cloud storage key."""
+def _locate_document(
+    document_id: str,
+    owner_id: Optional[str] = None,
+) -> Tuple[Dict[str, object], object]:
+    """Locate document metadata (enforcing owner_id when set) and path/storage key."""
     if settings.use_supabase:
-        target = get_document_record(document_id)
+        target = get_document_record(document_id, owner_id=owner_id)
         if target is None:
             raise DocumentNotFoundError(f"Document '{document_id}' not found.")
         storage_path = str(target.get("storage_path") or f"{document_id}.pdf")
@@ -125,6 +132,7 @@ def extract_and_chunk_document(
     document_id: str,
     chunk_size: Optional[int] = None,
     chunk_overlap: Optional[int] = None,
+    owner_id: Optional[str] = None,
 ) -> Dict[str, object]:
     """Run full extraction and chunking for a stored PDF and return summary + chunks.
 
@@ -133,7 +141,7 @@ def extract_and_chunk_document(
     lightweight `summary` dictionary without the full extracted text.
     """
     valid_id = validate_document_id(document_id)
-    record, stored_ref = _locate_document(valid_id)
+    record, stored_ref = _locate_document(valid_id, owner_id=owner_id)
     filename = str(record.get("filename", f"{valid_id}.pdf"))
 
     effective_size = chunk_size if chunk_size is not None else settings.chunk_size
@@ -161,6 +169,7 @@ def extract_and_chunk_document(
                 "status": "error",
                 "processed_at": datetime.now(timezone.utc).isoformat(),
             },
+            owner_id=owner_id,
         )
         raise
 
@@ -192,6 +201,7 @@ def extract_and_chunk_document(
             "total_chunks": total_chunks,
             "processed_at": datetime.now(timezone.utc).isoformat(),
         },
+        owner_id=owner_id,
     )
 
     summary = {
@@ -218,11 +228,13 @@ def process_document(
     document_id: str,
     chunk_size: Optional[int] = None,
     chunk_overlap: Optional[int] = None,
+    owner_id: Optional[str] = None,
 ) -> Dict[str, object]:
     """Process a stored PDF and return ONLY structured summary metadata."""
     result = extract_and_chunk_document(
         document_id=document_id,
         chunk_size=chunk_size,
         chunk_overlap=chunk_overlap,
+        owner_id=owner_id,
     )
     return result["summary"]

@@ -1,13 +1,36 @@
-import { createContext, useCallback, useContext, useEffect, useState } from 'react';
+import { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { INITIAL_PROFILE } from '../data/mockData';
 import { getBackendHealth, listDocuments } from '../services/api';
+import { useAuth } from './AuthContext';
 
-const STORAGE_KEY = 'nexus-ai-workspace-v2';
+const LEGACY_STORAGE_KEY = 'nexus-ai-workspace-v2';
+const USER_STORAGE_PREFIX = 'nexus-ai-workspace-v3:';
 const AppContext = createContext(null);
 
-function loadPersistedState() {
+function resolveStorageKey(userId, isAuthRequired) {
+  if (userId) return `${USER_STORAGE_PREFIX}${userId}`;
+  if (!isAuthRequired) return LEGACY_STORAGE_KEY;
+  return null;
+}
+
+function buildDefaultProfile(userEmail, userMetaName) {
+  if (!userEmail && !userMetaName) return INITIAL_PROFILE;
+  const email = userEmail || INITIAL_PROFILE.email;
+  const name =
+    userMetaName ||
+    (email.includes('@') ? email.split('@')[0] : INITIAL_PROFILE.name);
+  return {
+    name,
+    role: 'Researcher',
+    email,
+    workspaceName: INITIAL_PROFILE.workspaceName,
+  };
+}
+
+function loadPersistedState(storageKey) {
+  if (!storageKey) return null;
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
+    const raw = localStorage.getItem(storageKey);
     if (!raw) return null;
     return JSON.parse(raw);
   } catch {
@@ -28,18 +51,23 @@ export function mapBackendDocument(doc) {
 }
 
 export function AppProvider({ children }) {
-  const persisted = loadPersistedState();
+  const { user, authLoading, isAuthenticated, isAuthRequired } = useAuth();
+  const userId = user?.id || null;
+  const userEmail = user?.email || null;
+  const userMetaName =
+    user?.user_metadata?.full_name || user?.user_metadata?.name || null;
 
-  const [profile, setProfile] = useState(persisted?.profile || INITIAL_PROFILE);
+  const storageKey = authLoading ? null : resolveStorageKey(userId, isAuthRequired);
+  const hydratedKeyRef = useRef(null);
+
+  const [profile, setProfile] = useState(INITIAL_PROFILE);
   const [documents, setDocuments] = useState([]);
-  const [isLoadingDocs, setIsLoadingDocs] = useState(true);
+  const [isLoadingDocs, setIsLoadingDocs] = useState(false);
   const [docsError, setDocsError] = useState('');
 
-  const [conversations, setConversations] = useState(persisted?.conversations || []);
-  const [activities, setActivities] = useState(persisted?.activities || []);
-  const [activeConversationId, setActiveConversationId] = useState(
-    persisted?.activeConversationId || null
-  );
+  const [conversations, setConversations] = useState([]);
+  const [activities, setActivities] = useState([]);
+  const [activeConversationId, setActiveConversationId] = useState(null);
   const [focusedDocumentId, setFocusedDocumentId] = useState(null);
   const [selectedDocumentIds, setSelectedDocumentIds] = useState([]);
 
@@ -51,11 +79,54 @@ export function AppProvider({ children }) {
     error: '',
   });
 
-  // Persist user profile, conversations, and activity locally (documents live on FastAPI).
+  // Load isolated workspace state ONLY when the active user/storageKey changes
+  // (login, logout, or account switch). TOKEN_REFRESHED for the same user ID
+  // keeps hydratedKeyRef.current === storageKey and preserves all workspace state.
   useEffect(() => {
+    if (authLoading) return;
+
+    if (!storageKey) {
+      hydratedKeyRef.current = null;
+      setProfile(INITIAL_PROFILE);
+      setConversations([]);
+      setActivities([]);
+      setActiveConversationId(null);
+      setFocusedDocumentId(null);
+      setSelectedDocumentIds([]);
+      setDocuments([]);
+      setDocsError('');
+      return;
+    }
+
+    if (hydratedKeyRef.current === storageKey) {
+      if (userEmail) {
+        setProfile((prev) => (prev.email === userEmail ? prev : { ...prev, email: userEmail }));
+      }
+      return;
+    }
+
+    const defaultProfile = buildDefaultProfile(userEmail, userMetaName);
+    const persisted = loadPersistedState(storageKey);
+    const savedProfile = persisted?.profile || defaultProfile;
+    setProfile(
+      userEmail ? { ...savedProfile, email: userEmail } : savedProfile
+    );
+    setConversations(Array.isArray(persisted?.conversations) ? persisted.conversations : []);
+    setActivities(Array.isArray(persisted?.activities) ? persisted.activities : []);
+    setActiveConversationId(persisted?.activeConversationId || null);
+    setFocusedDocumentId(null);
+    setSelectedDocumentIds([]);
+    setDocuments([]);
+    setDocsError('');
+    hydratedKeyRef.current = storageKey;
+  }, [authLoading, storageKey, userId, userEmail, userMetaName]);
+
+  // Persist user profile, conversations, and activity strictly under the active user's key.
+  useEffect(() => {
+    if (!storageKey || hydratedKeyRef.current !== storageKey) return;
     try {
       localStorage.setItem(
-        STORAGE_KEY,
+        storageKey,
         JSON.stringify({
           profile,
           conversations,
@@ -66,7 +137,7 @@ export function AppProvider({ children }) {
     } catch {
       // Ignore quota or storage restrictions
     }
-  }, [profile, conversations, activities, activeConversationId]);
+  }, [storageKey, profile, conversations, activities, activeConversationId]);
 
   const checkHealth = useCallback(async () => {
     setBackendHealth((prev) => ({ ...prev, checking: true, error: '' }));
@@ -91,6 +162,13 @@ export function AppProvider({ children }) {
   }, []);
 
   const refreshDocuments = useCallback(async () => {
+    if (isAuthRequired && !isAuthenticated) {
+      setDocuments([]);
+      setDocsError('');
+      setIsLoadingDocs(false);
+      return;
+    }
+
     setIsLoadingDocs(true);
     setDocsError('');
     try {
@@ -108,12 +186,22 @@ export function AppProvider({ children }) {
     } finally {
       setIsLoadingDocs(false);
     }
-  }, []);
+  }, [isAuthRequired, isAuthenticated]);
 
   useEffect(() => {
     checkHealth();
+  }, [checkHealth]);
+
+  useEffect(() => {
+    if (authLoading) return;
+    if (isAuthRequired && !isAuthenticated) {
+      setDocuments([]);
+      setDocsError('');
+      setIsLoadingDocs(false);
+      return;
+    }
     refreshDocuments();
-  }, [checkHealth, refreshDocuments]);
+  }, [authLoading, isAuthRequired, isAuthenticated, userId, refreshDocuments]);
 
   const logActivity = useCallback((type, title, detail) => {
     const entry = {
@@ -127,18 +215,20 @@ export function AppProvider({ children }) {
   }, []);
 
   const resetLocalWorkspace = useCallback(() => {
-    setProfile(INITIAL_PROFILE);
+    setProfile(buildDefaultProfile(userEmail, userMetaName));
     setConversations([]);
     setActivities([]);
     setActiveConversationId(null);
     setFocusedDocumentId(null);
     setSelectedDocumentIds([]);
-    try {
-      localStorage.removeItem(STORAGE_KEY);
-    } catch {
-      // Ignore storage errors
+    if (storageKey) {
+      try {
+        localStorage.removeItem(storageKey);
+      } catch {
+        // Ignore storage errors
+      }
     }
-  }, []);
+  }, [storageKey, userEmail, userMetaName]);
 
   return (
     <AppContext.Provider

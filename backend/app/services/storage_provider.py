@@ -52,10 +52,13 @@ def generate_query_embedding(query: str) -> List[float]:
 def count_document_chunks(
     document_id: Optional[str] = None,
     document_ids: Optional[List[str]] = None,
+    owner_id: Optional[str] = None,
 ) -> int:
     if is_supabase_mode():
         return pgvector_store.count_document_chunks(
-            document_id=document_id, document_ids=document_ids
+            document_id=document_id,
+            document_ids=document_ids,
+            owner_id=owner_id,
         )
     return chroma_store.count_document_chunks(
         document_id=document_id, document_ids=document_ids
@@ -64,19 +67,25 @@ def count_document_chunks(
 
 def list_indexed_documents(
     document_ids: Optional[List[str]] = None,
+    owner_id: Optional[str] = None,
 ) -> List[Dict[str, str]]:
     if is_supabase_mode():
-        return pgvector_store.list_indexed_documents(document_ids=document_ids)
+        return pgvector_store.list_indexed_documents(
+            document_ids=document_ids, owner_id=owner_id
+        )
     return chroma_store.list_indexed_documents(document_ids=document_ids)
 
 
 def get_first_page_chunk(
     document_id: str,
     query_embedding: Optional[List[float]] = None,
+    owner_id: Optional[str] = None,
 ) -> Optional[Dict[str, object]]:
     if is_supabase_mode():
         return pgvector_store.get_first_page_chunk(
-            document_id=document_id, query_embedding=query_embedding
+            document_id=document_id,
+            query_embedding=query_embedding,
+            owner_id=owner_id,
         )
     return chroma_store.get_first_page_chunk(
         document_id=document_id, query_embedding=query_embedding
@@ -87,12 +96,14 @@ def search_similar_chunks(
     query_embedding: List[float],
     top_k: int = 5,
     document_ids: Optional[List[str]] = None,
+    owner_id: Optional[str] = None,
 ) -> List[Dict[str, object]]:
     if is_supabase_mode():
         return pgvector_store.search_similar_chunks(
             query_embedding=query_embedding,
             top_k=top_k,
             document_ids=document_ids,
+            owner_id=owner_id,
         )
     return chroma_store.search_similar_chunks(
         query_embedding=query_embedding,
@@ -125,15 +136,24 @@ def delete_document_chunks(document_id: str) -> int:
     return chroma_store.delete_document_chunks(document_id)
 
 
-def get_all_chunk_metadatas() -> List[Dict[str, object]]:
-    """Return lightweight metadata dicts for all stored chunks (for evaluation stats)."""
+def get_all_chunk_metadatas(owner_id: Optional[str] = None) -> List[Dict[str, object]]:
+    """Return lightweight metadata dicts for stored chunks (scoped by owner_id when set)."""
     if is_supabase_mode():
         supabase = get_supabase_client()
-        response = (
-            supabase.table(pgvector_store.CHUNKS_TABLE)
-            .select("document_id, word_count")
-            .execute()
+        query = supabase.table(pgvector_store.CHUNKS_TABLE).select(
+            "document_id, word_count"
         )
+        if owner_id is not None:
+            owned_ids = pgvector_store._get_owned_document_ids(
+                owner_id, client=supabase
+            )
+            if not owned_ids:
+                return []
+            if len(owned_ids) == 1:
+                query = query.eq("document_id", owned_ids[0])
+            else:
+                query = query.in_("document_id", owned_ids)
+        response = query.execute()
         return getattr(response, "data", None) or []
 
     if not chroma_store._db_exists():

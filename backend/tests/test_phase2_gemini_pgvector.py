@@ -397,6 +397,7 @@ class TestPgVectorStore(unittest.TestCase):
                 "query_embedding": query_vec,
                 "match_count": 5,
                 "filter_document_ids": [DOC_1],
+                "filter_owner_id": None,
             },
         )
         self.assertEqual(len(matches), 1)

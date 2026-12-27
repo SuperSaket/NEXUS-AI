@@ -9,8 +9,9 @@ and cosine similarity scores.
 import time
 from typing import Dict, List
 
-from fastapi import APIRouter, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, status
 
+from app.auth.security import AuthenticatedUser, get_current_user
 from app.config import settings
 from app.db.pgvector_store import PgVectorStoreError
 from app.db.supabase_client import SupabaseClientError, SupabaseConfigurationError
@@ -52,9 +53,12 @@ def _safe_file_size(path) -> int:
     response_model=EvaluationStatsResponse,
     summary="Get genuine live RAG library and ChromaDB metrics",
 )
-def get_evaluation_stats() -> EvaluationStatsResponse:
-    """Compute real counts, word averages, and storage sizes from disk and ChromaDB."""
-    registry = load_registry()
+def get_evaluation_stats(
+    current_user: AuthenticatedUser | None = Depends(get_current_user),
+) -> EvaluationStatsResponse:
+    """Compute real counts, word averages, and storage sizes scoped to the current user."""
+    owner_id = current_user.user_id if current_user is not None else None
+    registry = load_registry(owner_id=owner_id)
 
     vector_counts: Dict[str, int] = {}
     word_totals: Dict[str, int] = {}
@@ -62,7 +66,7 @@ def get_evaluation_stats() -> EvaluationStatsResponse:
     total_indexed_words = 0
 
     try:
-        metadatas = get_all_chunk_metadatas()
+        metadatas = get_all_chunk_metadatas(owner_id=owner_id)
         for meta in metadatas:
             if not meta:
                 continue
@@ -154,8 +158,11 @@ def get_evaluation_stats() -> EvaluationStatsResponse:
 )
 def run_retrieval_evaluation(
     payload: RetrievalEvalRequest,
+    current_user: AuthenticatedUser | None = Depends(get_current_user),
 ) -> RetrievalEvalResponse:
-    """Run real embedding + ChromaDB searches (zero Gemini calls) and report metrics."""
+    """Run real embedding + vector searches scoped to the current user."""
+    owner_id = current_user.user_id if current_user is not None else None
+
     results: List[RetrievalEvalResult] = []
     relevant_scores: List[float] = []
     irrelevant_scores: List[float] = []
@@ -175,7 +182,11 @@ def run_retrieval_evaluation(
         start = time.perf_counter()
         try:
             q_vec = generate_query_embedding(question)
-            matches = search_similar_chunks(query_embedding=q_vec, top_k=payload.top_k)
+            matches = search_similar_chunks(
+                query_embedding=q_vec,
+                top_k=payload.top_k,
+                owner_id=owner_id,
+            )
         except GeminiEmbeddingQuotaError as exc:
             raise HTTPException(
                 status_code=status.HTTP_429_TOO_MANY_REQUESTS,

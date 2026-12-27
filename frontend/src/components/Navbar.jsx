@@ -1,14 +1,19 @@
 import { useState } from 'react';
 import { Link } from 'react-router-dom';
 import { Menu, Moon, Sparkles, Sun, X } from 'lucide-react';
+import { useAuth } from '../context/AuthContext';
 import { useTheme } from '../context/ThemeContext';
 
 /**
  * Minimal top navigation bar used on the public Landing page.
  */
 export default function Navbar() {
+  const { isAuthenticated, isAuthRequired } = useAuth();
   const { theme, toggleTheme } = useTheme();
   const [mobileOpen, setMobileOpen] = useState(false);
+
+  const primaryCtaPath = isAuthRequired && !isAuthenticated ? '/login' : '/dashboard';
+  const primaryCtaLabel = isAuthRequired && !isAuthenticated ? 'Sign In' : 'Get Started';
 
   const handleAnchorClick = (event, targetId) => {
     event.preventDefault();
@@ -74,8 +79,8 @@ export default function Navbar() {
             {theme === 'light' ? <Moon size={17} /> : <Sun size={17} />}
           </button>
 
-          <Link to="/dashboard" className="btn btn-primary btn-sm">
-            Get Started
+          <Link to={primaryCtaPath} className="btn btn-primary btn-sm">
+            {primaryCtaLabel}
           </Link>
 
           <button

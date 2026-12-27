@@ -24,9 +24,39 @@ from app.db.supabase_client import (
 )
 
 CHUNKS_TABLE = "document_chunks"
+DOCUMENTS_TABLE = "documents"
 MATCH_RPC = "match_document_chunks"
 STORAGE_BYTES_RPC = "get_vector_storage_bytes"
 DEFAULT_UPSERT_BATCH_SIZE = 100
+
+
+def _get_owned_document_ids(
+    owner_id: str,
+    document_ids: Optional[List[str]] = None,
+    client: Optional[Any] = None,
+) -> List[str]:
+    """Return document UUIDs owned by `owner_id`, optionally intersected with `document_ids`."""
+    valid_owner = _validate_uuid(owner_id)
+    supabase = _get_client(client)
+    try:
+        query = (
+            supabase.table(DOCUMENTS_TABLE)
+            .select("document_id")
+            .eq("owner_id", valid_owner)
+        )
+        if document_ids:
+            clean_ids = [_validate_uuid(doc_id) for doc_id in document_ids]
+            if len(clean_ids) == 1:
+                query = query.eq("document_id", clean_ids[0])
+            else:
+                query = query.in_("document_id", clean_ids)
+        response = query.execute()
+        rows = getattr(response, "data", None) or []
+        return [str(r.get("document_id")) for r in rows if r.get("document_id")]
+    except (SupabaseConfigurationError, SupabaseClientError):
+        raise
+    except Exception as exc:
+        raise _wrap_error("Failed to verify owned document IDs", exc) from exc
 
 
 class PgVectorStoreError(RuntimeError):
@@ -223,21 +253,34 @@ def replace_document_chunks(
 def count_document_chunks(
     document_id: Optional[str] = None,
     document_ids: Optional[List[str]] = None,
+    owner_id: Optional[str] = None,
     client: Optional[Any] = None,
 ) -> int:
-    """Count total stored chunk vectors, optionally scoped to one or more document IDs."""
+    """Count total stored chunk vectors, scoped by document ID(s) and owner_id when set."""
     supabase = _get_client(client)
+
+    scoped_ids: Optional[List[str]] = None
+    if owner_id is not None:
+        requested = (
+            document_ids
+            if document_ids
+            else ([document_id] if document_id else None)
+        )
+        scoped_ids = _get_owned_document_ids(owner_id, requested, client=supabase)
+        if not scoped_ids:
+            return 0
+    elif document_ids:
+        scoped_ids = [_validate_uuid(doc_id) for doc_id in document_ids]
+    elif document_id:
+        scoped_ids = [_validate_uuid(document_id)]
 
     try:
         query = supabase.table(CHUNKS_TABLE).select("chunk_id", count="exact")
-        if document_ids:
-            clean_ids = [_validate_uuid(doc_id) for doc_id in document_ids]
-            if len(clean_ids) == 1:
-                query = query.eq("document_id", clean_ids[0])
+        if scoped_ids:
+            if len(scoped_ids) == 1:
+                query = query.eq("document_id", scoped_ids[0])
             else:
-                query = query.in_("document_id", clean_ids)
-        elif document_id:
-            query = query.eq("document_id", _validate_uuid(document_id))
+                query = query.in_("document_id", scoped_ids)
 
         response = query.limit(1).execute()
         count = getattr(response, "count", None)
@@ -252,19 +295,27 @@ def count_document_chunks(
 
 def list_indexed_documents(
     document_ids: Optional[List[str]] = None,
+    owner_id: Optional[str] = None,
     client: Optional[Any] = None,
 ) -> List[Dict[str, str]]:
-    """Return unique indexed documents ({document_id, filename}) stored in pgvector."""
+    """Return unique indexed documents ({document_id, filename}) scoped by owner_id when set."""
     supabase = _get_client(client)
+
+    scoped_ids: Optional[List[str]] = None
+    if owner_id is not None:
+        scoped_ids = _get_owned_document_ids(owner_id, document_ids, client=supabase)
+        if not scoped_ids:
+            return []
+    elif document_ids:
+        scoped_ids = [_validate_uuid(doc_id) for doc_id in document_ids]
 
     try:
         query = supabase.table(CHUNKS_TABLE).select("document_id, filename")
-        if document_ids:
-            clean_ids = [_validate_uuid(doc_id) for doc_id in document_ids]
-            if len(clean_ids) == 1:
-                query = query.eq("document_id", clean_ids[0])
+        if scoped_ids:
+            if len(scoped_ids) == 1:
+                query = query.eq("document_id", scoped_ids[0])
             else:
-                query = query.in_("document_id", clean_ids)
+                query = query.in_("document_id", scoped_ids)
 
         response = query.execute()
         rows = getattr(response, "data", None) or []
@@ -288,18 +339,20 @@ def list_indexed_documents(
 def get_first_page_chunk(
     document_id: str,
     query_embedding: Optional[List[float]] = None,
+    owner_id: Optional[str] = None,
     client: Optional[Any] = None,
 ) -> Optional[Dict[str, object]]:
-    """Return the first indexed chunk (preferring page 1) for a document, if present.
-
-    When `query_embedding` is supplied, computes the real cosine similarity score
-    from the stored pgvector embedding so pinned overview citations never show 0.0.
-    """
+    """Return the first indexed chunk (preferring page 1) for an owned document."""
     valid_id = _validate_uuid(document_id)
     validated_query = (
         _validate_embedding(query_embedding) if query_embedding is not None else None
     )
     supabase = _get_client(client)
+
+    if owner_id is not None:
+        owned = _get_owned_document_ids(owner_id, [valid_id], client=supabase)
+        if not owned:
+            return None
 
     fields = "chunk_id, document_id, filename, page_number, chunk_index, word_count, char_count, content"
     if validated_query is not None:
@@ -344,11 +397,17 @@ def get_first_page_chunk(
 
 def get_document_chunks(
     document_id: str,
+    owner_id: Optional[str] = None,
     client: Optional[Any] = None,
 ) -> Dict[str, object]:
-    """Retrieve stored chunk IDs and metadata for a specific document."""
+    """Retrieve stored chunk IDs and metadata for a specific owned document."""
     valid_id = _validate_uuid(document_id)
     supabase = _get_client(client)
+
+    if owner_id is not None:
+        owned = _get_owned_document_ids(owner_id, [valid_id], client=supabase)
+        if not owned:
+            return {"ids": [], "metadatas": []}
 
     try:
         response = (
@@ -389,9 +448,10 @@ def search_similar_chunks(
     query_embedding: List[float],
     top_k: int = 5,
     document_ids: Optional[List[str]] = None,
+    owner_id: Optional[str] = None,
     client: Optional[Any] = None,
 ) -> List[Dict[str, object]]:
-    """Run cosine similarity search via the existing `public.match_document_chunks` RPC."""
+    """Run cosine similarity search via `public.match_document_chunks` (4-arg ownership-aware RPC)."""
     validated_query = _validate_embedding(query_embedding)
     if top_k <= 0:
         raise ValueError("top_k must be a positive integer.")
@@ -400,11 +460,16 @@ def search_similar_chunks(
     if document_ids:
         filter_ids = [_validate_uuid(doc_id) for doc_id in document_ids]
 
+    filter_owner: Optional[str] = (
+        _validate_uuid(owner_id) if owner_id is not None else None
+    )
+
     supabase = _get_client(client)
     params = {
         "query_embedding": validated_query,
         "match_count": int(top_k),
         "filter_document_ids": filter_ids,
+        "filter_owner_id": filter_owner,
     }
 
     try:

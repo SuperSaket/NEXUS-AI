@@ -10,7 +10,7 @@ Pipeline:
 """
 
 from datetime import datetime, timezone
-from typing import Dict
+from typing import Dict, Optional
 
 from app.db.pgvector_store import PgVectorStoreError
 from app.ingestion.pdf_extractor import PDFExtractionError
@@ -28,9 +28,12 @@ from app.vectorstore.embeddings import EmbeddingError
 from app.vectorstore.gemini_embeddings import GeminiEmbeddingError
 
 
-def index_document(document_id: str) -> Dict[str, object]:
-    """Extract, chunk, embed, and persist a document's vectors in ChromaDB."""
-    extraction_result = extract_and_chunk_document(document_id)
+def index_document(
+    document_id: str,
+    owner_id: Optional[str] = None,
+) -> Dict[str, object]:
+    """Extract, chunk, embed, and persist a document's vectors in the vector store."""
+    extraction_result = extract_and_chunk_document(document_id, owner_id=owner_id)
     summary = extraction_result["summary"]
     chunks = extraction_result["chunks"]
 
@@ -48,6 +51,7 @@ def index_document(document_id: str) -> Dict[str, object]:
                 "indexed_chunks": 0,
                 "indexed_at": datetime.now(timezone.utc).isoformat(),
             },
+            owner_id=owner_id,
         )
         return {
             "document_id": valid_id,
@@ -78,6 +82,7 @@ def index_document(document_id: str) -> Dict[str, object]:
                 "status": "index_error",
                 "indexed_at": datetime.now(timezone.utc).isoformat(),
             },
+            owner_id=owner_id,
         )
         raise
 
@@ -89,6 +94,7 @@ def index_document(document_id: str) -> Dict[str, object]:
             "indexed_chunks": indexed_count,
             "indexed_at": datetime.now(timezone.utc).isoformat(),
         },
+        owner_id=owner_id,
     )
 
     store_label = active_collection_name()

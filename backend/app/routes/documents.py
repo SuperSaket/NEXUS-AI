@@ -11,9 +11,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, List
 
-from fastapi import APIRouter, File, HTTPException, Query, UploadFile, status
+from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 
+from app.auth.security import AuthenticatedUser, get_current_user
 from app.config import settings
 from app.db.document_repository import (
     DocumentRepositoryError,
@@ -95,7 +96,10 @@ def _save_registry(records: List[Dict[str, object]]) -> None:
     status_code=status.HTTP_201_CREATED,
     summary="Request a short-lived signed URL for direct PDF upload to private Supabase Storage",
 )
-def request_signed_upload_url(payload: UploadUrlRequest) -> UploadUrlResponse:
+def request_signed_upload_url(
+    payload: UploadUrlRequest,
+    current_user: AuthenticatedUser | None = Depends(get_current_user),
+) -> UploadUrlResponse:
     """Create a pending document row and return a private signed upload URL."""
     if not settings.use_supabase:
         raise HTTPException(
@@ -123,23 +127,28 @@ def request_signed_upload_url(payload: UploadUrlRequest) -> UploadUrlResponse:
             detail=f"File exceeds the {settings.max_upload_size_mb} MB upload limit.",
         )
 
+    owner_id = current_user.user_id if current_user is not None else None
     document_id = str(uuid.uuid4())
-    storage_path = f"{document_id}.pdf"
+    # New authenticated uploads live under <owner_id>/<document_id>.pdf; legacy
+    # PDFs remain readable at their existing flat storage_path from Postgres.
+    storage_path = f"{owner_id}/{document_id}.pdf" if owner_id else f"{document_id}.pdf"
     uploaded_at = datetime.now(timezone.utc).isoformat()
+
+    record_payload: Dict[str, object] = {
+        "document_id": document_id,
+        "filename": safe_filename,
+        "storage_path": storage_path,
+        "size_bytes": int(payload.size_bytes),
+        "page_count": None,
+        "status": "pending_upload",
+        "uploaded_at": uploaded_at,
+    }
+    if owner_id is not None:
+        record_payload["owner_id"] = owner_id
 
     try:
         signed = create_signed_upload_url(storage_path)
-        create_document_record(
-            {
-                "document_id": document_id,
-                "filename": safe_filename,
-                "storage_path": storage_path,
-                "size_bytes": int(payload.size_bytes),
-                "page_count": None,
-                "status": "pending_upload",
-                "uploaded_at": uploaded_at,
-            }
-        )
+        create_document_record(record_payload)
     except SupabaseConfigurationError as exc:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -169,7 +178,10 @@ def request_signed_upload_url(payload: UploadUrlRequest) -> UploadUrlResponse:
     response_model=DocumentUploadResponse,
     summary="Confirm a direct Supabase Storage PDF upload and validate its contents",
 )
-def confirm_signed_upload(document_id: str) -> DocumentUploadResponse:
+def confirm_signed_upload(
+    document_id: str,
+    current_user: AuthenticatedUser | None = Depends(get_current_user),
+) -> DocumentUploadResponse:
     """Verify the uploaded object in private storage is a valid non-empty PDF."""
     if not settings.use_supabase:
         raise HTTPException(
@@ -177,9 +189,10 @@ def confirm_signed_upload(document_id: str) -> DocumentUploadResponse:
             detail="Upload confirmation requires STORAGE_BACKEND=supabase.",
         )
 
+    owner_id = current_user.user_id if current_user is not None else None
     try:
         valid_id = validate_document_id(document_id)
-        record, storage_ref = _locate_document(valid_id)
+        record, storage_ref = _locate_document(valid_id, owner_id=owner_id)
     except InvalidDocumentIdError as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -213,7 +226,7 @@ def confirm_signed_upload(document_id: str) -> DocumentUploadResponse:
     if len(content) > settings.max_upload_size_bytes:
         try:
             delete_pdf_object(storage_path)
-            delete_document_record(valid_id)
+            delete_document_record(valid_id, owner_id=owner_id)
         except Exception:
             pass
         raise HTTPException(
@@ -224,7 +237,7 @@ def confirm_signed_upload(document_id: str) -> DocumentUploadResponse:
     if not content.startswith(b"%PDF-"):
         try:
             delete_pdf_object(storage_path)
-            delete_document_record(valid_id)
+            delete_document_record(valid_id, owner_id=owner_id)
         except Exception:
             pass
         raise HTTPException(
@@ -247,6 +260,7 @@ def confirm_signed_upload(document_id: str) -> DocumentUploadResponse:
                 "size_bytes": len(content),
                 "page_count": page_count,
             },
+            owner_id=owner_id,
         )
     except (SupabaseClientError, DocumentRepositoryError) as exc:
         raise HTTPException(
@@ -269,7 +283,10 @@ def confirm_signed_upload(document_id: str) -> DocumentUploadResponse:
     status_code=status.HTTP_201_CREATED,
     summary="Upload a PDF document",
 )
-async def upload_document(file: UploadFile = File(...)) -> DocumentUploadResponse:
+async def upload_document(
+    file: UploadFile = File(...),
+    current_user: AuthenticatedUser | None = Depends(get_current_user),
+) -> DocumentUploadResponse:
     """Validate and safely store an uploaded PDF file."""
     safe_filename = _sanitize_filename(file.filename or "")
 
@@ -324,25 +341,27 @@ async def upload_document(file: UploadFile = File(...)) -> DocumentUploadRespons
     uploaded_at = datetime.now(timezone.utc).isoformat()
 
     if settings.use_supabase:
-        storage_path = f"{document_id}.pdf"
+        owner_id = current_user.user_id if current_user is not None else None
+        storage_path = f"{owner_id}/{document_id}.pdf" if owner_id else f"{document_id}.pdf"
         page_count = None
         try:
             page_count = get_pdf_page_count_bytes(content)
         except Exception:
             page_count = None
+        record_payload: Dict[str, object] = {
+            "document_id": document_id,
+            "filename": safe_filename,
+            "storage_path": storage_path,
+            "size_bytes": len(content),
+            "page_count": page_count,
+            "status": "uploaded",
+            "uploaded_at": uploaded_at,
+        }
+        if owner_id is not None:
+            record_payload["owner_id"] = owner_id
         try:
             upload_pdf_bytes(storage_path, content)
-            create_document_record(
-                {
-                    "document_id": document_id,
-                    "filename": safe_filename,
-                    "storage_path": storage_path,
-                    "size_bytes": len(content),
-                    "page_count": page_count,
-                    "status": "uploaded",
-                    "uploaded_at": uploaded_at,
-                }
-            )
+            create_document_record(record_payload)
         except SupabaseConfigurationError as exc:
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -408,9 +427,12 @@ async def upload_document(file: UploadFile = File(...)) -> DocumentUploadRespons
     response_model=DocumentListResponse,
     summary="List uploaded documents",
 )
-async def list_documents() -> DocumentListResponse:
-    """Return metadata for all uploaded PDF documents."""
-    records = _load_registry()
+def list_documents(
+    current_user: AuthenticatedUser | None = Depends(get_current_user),
+) -> DocumentListResponse:
+    """Return metadata for uploaded PDF documents scoped to the current user."""
+    owner_id = current_user.user_id if current_user is not None else None
+    records = load_registry(owner_id=owner_id)
     documents = [
         DocumentInfo(
             document_id=str(item["document_id"]),
@@ -438,11 +460,13 @@ async def list_documents() -> DocumentListResponse:
 def get_document_file(
     document_id: str,
     response_format: str = Query(default="redirect", alias="format"),
+    current_user: AuthenticatedUser | None = Depends(get_current_user),
 ):
     """Safely serve a PDF inline locally or via a short-lived private signed URL."""
+    owner_id = current_user.user_id if current_user is not None else None
     try:
         valid_id = validate_document_id(document_id)
-        record, stored_ref = _locate_document(valid_id)
+        record, stored_ref = _locate_document(valid_id, owner_id=owner_id)
     except InvalidDocumentIdError as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -516,10 +540,14 @@ def get_document_file(
     response_model=DocumentProcessResponse,
     summary="Extract text and chunk an uploaded PDF document",
 )
-def process_uploaded_document(document_id: str) -> DocumentProcessResponse:
-    """Run Phase 3 PDF extraction and word-based overlapping chunking."""
+def process_uploaded_document(
+    document_id: str,
+    current_user: AuthenticatedUser | None = Depends(get_current_user),
+) -> DocumentProcessResponse:
+    """Run PDF extraction and word-based overlapping chunking."""
+    owner_id = current_user.user_id if current_user is not None else None
     try:
-        summary = process_document(document_id)
+        summary = process_document(document_id, owner_id=owner_id)
         return DocumentProcessResponse(**summary)
     except InvalidDocumentIdError as exc:
         raise HTTPException(
@@ -558,10 +586,17 @@ def process_uploaded_document(document_id: str) -> DocumentProcessResponse:
     response_model=DocumentIndexResponse,
     summary="Embed and index an uploaded PDF document into the vector store",
 )
-def index_uploaded_document(document_id: str) -> DocumentIndexResponse:
+def index_uploaded_document(
+    document_id: str,
+    current_user: AuthenticatedUser | None = Depends(get_current_user),
+) -> DocumentIndexResponse:
     """Run extraction, chunking, embedding generation, and vector storage."""
+    owner_id = current_user.user_id if current_user is not None else None
     try:
-        result = index_document(document_id)
+        valid_id = validate_document_id(document_id)
+        if owner_id is not None:
+            _locate_document(valid_id, owner_id=owner_id)
+        result = index_document(valid_id, owner_id=owner_id)
         return DocumentIndexResponse(**result)
     except InvalidDocumentIdError as exc:
         raise HTTPException(
@@ -612,7 +647,10 @@ def index_uploaded_document(document_id: str) -> DocumentIndexResponse:
     response_model=DocumentDeleteResponse,
     summary="Delete a document and its vector records",
 )
-def delete_document(document_id: str) -> DocumentDeleteResponse:
+def delete_document(
+    document_id: str,
+    current_user: AuthenticatedUser | None = Depends(get_current_user),
+) -> DocumentDeleteResponse:
     """Delete an uploaded PDF file, its metadata record, and any vector records."""
     # Allow only UUID-like IDs to keep path resolution completely safe.
     try:
@@ -623,9 +661,10 @@ def delete_document(document_id: str) -> DocumentDeleteResponse:
             detail="Invalid document_id format.",
         )
 
+    owner_id = current_user.user_id if current_user is not None else None
     if settings.use_supabase:
         try:
-            target, storage_ref = _locate_document(valid_id)
+            target, storage_ref = _locate_document(valid_id, owner_id=owner_id)
         except DocumentNotFoundError:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
@@ -655,7 +694,7 @@ def delete_document(document_id: str) -> DocumentDeleteResponse:
             vectors_deleted = 0
 
         try:
-            delete_document_record(valid_id)
+            delete_document_record(valid_id, owner_id=owner_id)
         except (SupabaseClientError, DocumentRepositoryError) as exc:
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,

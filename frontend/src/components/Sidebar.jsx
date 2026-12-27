@@ -8,6 +8,7 @@ import {
   FileText,
   Home,
   LayoutDashboard,
+  LogOut,
   MessageSquare,
   Moon,
   Pencil,
@@ -20,6 +21,7 @@ import {
   X,
 } from 'lucide-react';
 import { useAppContext } from '../context/AppContext';
+import { useAuth } from '../context/AuthContext';
 import { useTheme } from '../context/ThemeContext';
 import { useChat } from '../hooks/useChat';
 
@@ -40,6 +42,7 @@ export default function Sidebar({ isOpen, onClose }) {
   const navigate = useNavigate();
   const location = useLocation();
   const { profile } = useAppContext();
+  const { user, isAuthenticated, signOut } = useAuth();
   const { theme, toggleTheme } = useTheme();
   const {
     conversations,
@@ -91,6 +94,12 @@ export default function Sidebar({ isOpen, onClose }) {
   const cancelRename = () => {
     setEditingId(null);
     setDraftTitle('');
+  };
+
+  const handleSignOut = async () => {
+    await signOut();
+    onClose();
+    navigate('/login', { replace: true });
   };
 
   return (
@@ -345,9 +354,22 @@ export default function Sidebar({ isOpen, onClose }) {
             <div className="sidebar-avatar">{getInitials(profile.name)}</div>
             <div className="sidebar-profile-meta">
               <div className="sidebar-profile-name">{profile.name}</div>
-              <div className="sidebar-profile-role">{profile.role}</div>
+              <div className="sidebar-profile-role" title={user?.email || profile.role}>
+                {user?.email || profile.role}
+              </div>
             </div>
           </div>
+
+          {isAuthenticated && (
+            <button
+              type="button"
+              className="sidebar-logout-btn"
+              onClick={handleSignOut}
+            >
+              <LogOut size={14} />
+              <span>Sign Out</span>
+            </button>
+          )}
         </div>
       </aside>
     </>

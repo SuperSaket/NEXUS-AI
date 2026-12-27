@@ -6,6 +6,7 @@ import './styles/landing.css';
 import './styles/dashboard.css';
 import './styles/chat.css';
 import './styles/documents.css';
+import './styles/auth.css';
 import App from './App.jsx';
 
 createRoot(document.getElementById('root')).render(

@@ -22,6 +22,7 @@ from app.db.supabase_client import (
 DOCUMENTS_TABLE = "documents"
 _ALLOWED_COLUMNS = {
     "document_id",
+    "owner_id",
     "filename",
     "storage_path",
     "size_bytes",
@@ -83,6 +84,8 @@ def create_document_record(
     """Insert a new metadata row into `public.documents`."""
     payload = _filter_payload(record)
     payload["document_id"] = _validate_uuid(str(payload.get("document_id") or ""))
+    if payload.get("owner_id") is not None:
+        payload["owner_id"] = _validate_uuid(str(payload["owner_id"]))
     supabase = _get_client(client)
 
     try:
@@ -95,16 +98,17 @@ def create_document_record(
         raise _wrap_error("Failed to create document record in Supabase", exc) from exc
 
 
-def list_document_records(client: Optional[Any] = None) -> List[Dict[str, Any]]:
-    """Return all document metadata records ordered newest-first."""
+def list_document_records(
+    owner_id: Optional[str] = None,
+    client: Optional[Any] = None,
+) -> List[Dict[str, Any]]:
+    """Return document metadata records ordered newest-first, scoped by owner_id when set."""
     supabase = _get_client(client)
     try:
-        response = (
-            supabase.table(DOCUMENTS_TABLE)
-            .select("*")
-            .order("uploaded_at", desc=True)
-            .execute()
-        )
+        query = supabase.table(DOCUMENTS_TABLE).select("*")
+        if owner_id is not None:
+            query = query.eq("owner_id", _validate_uuid(owner_id))
+        response = query.order("uploaded_at", desc=True).execute()
         rows = getattr(response, "data", None) or []
         return [_normalize_row(row) for row in rows]
     except (SupabaseConfigurationError, SupabaseClientError):
@@ -115,19 +119,21 @@ def list_document_records(client: Optional[Any] = None) -> List[Dict[str, Any]]:
 
 def get_document_record(
     document_id: str,
+    owner_id: Optional[str] = None,
     client: Optional[Any] = None,
 ) -> Optional[Dict[str, Any]]:
-    """Fetch a single document metadata row by UUID, or None if not found."""
+    """Fetch a single document metadata row by UUID (and owner_id when set)."""
     valid_id = _validate_uuid(document_id)
     supabase = _get_client(client)
     try:
-        response = (
+        query = (
             supabase.table(DOCUMENTS_TABLE)
             .select("*")
             .eq("document_id", valid_id)
-            .limit(1)
-            .execute()
         )
+        if owner_id is not None:
+            query = query.eq("owner_id", _validate_uuid(owner_id))
+        response = query.limit(1).execute()
         rows = getattr(response, "data", None) or []
         return _normalize_row(rows[0]) if rows else None
     except (SupabaseConfigurationError, SupabaseClientError):
@@ -141,23 +147,30 @@ def get_document_record(
 def update_document_record(
     document_id: str,
     updates: Dict[str, Any],
+    owner_id: Optional[str] = None,
     client: Optional[Any] = None,
 ) -> Optional[Dict[str, Any]]:
-    """Update status/processing/indexing fields on a `public.documents` row."""
+    """Update status/processing/indexing fields on a `public.documents` row.
+
+    Ownership (`owner_id`) can never be overwritten through updates.
+    """
     valid_id = _validate_uuid(document_id)
     payload = _filter_payload(updates)
     payload.pop("document_id", None)
+    payload.pop("owner_id", None)
     if not payload:
-        return get_document_record(valid_id, client=client)
+        return get_document_record(valid_id, owner_id=owner_id, client=client)
 
     supabase = _get_client(client)
     try:
-        response = (
+        query = (
             supabase.table(DOCUMENTS_TABLE)
             .update(payload)
             .eq("document_id", valid_id)
-            .execute()
         )
+        if owner_id is not None:
+            query = query.eq("owner_id", _validate_uuid(owner_id))
+        response = query.execute()
         rows = getattr(response, "data", None) or []
         return _normalize_row(rows[0]) if rows else None
     except (SupabaseConfigurationError, SupabaseClientError):
@@ -170,18 +183,21 @@ def update_document_record(
 
 def delete_document_record(
     document_id: str,
+    owner_id: Optional[str] = None,
     client: Optional[Any] = None,
 ) -> bool:
-    """Delete a document metadata row from `public.documents`."""
+    """Delete a document metadata row from `public.documents` (scoped by owner_id when set)."""
     valid_id = _validate_uuid(document_id)
     supabase = _get_client(client)
     try:
-        response = (
+        query = (
             supabase.table(DOCUMENTS_TABLE)
             .delete()
             .eq("document_id", valid_id)
-            .execute()
         )
+        if owner_id is not None:
+            query = query.eq("owner_id", _validate_uuid(owner_id))
+        response = query.execute()
         rows = getattr(response, "data", None) or []
         return len(rows) > 0
     except (SupabaseConfigurationError, SupabaseClientError):

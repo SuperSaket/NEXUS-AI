@@ -18,6 +18,11 @@ async def lifespan(_app: FastAPI):
     yield
 
 
+# Hide interactive API documentation in production when authentication is enabled.
+_hide_api_docs = (
+    settings.app_env.strip().lower() == "production" and settings.auth_enabled
+)
+
 app = FastAPI(
     title=settings.app_name,
     version=settings.app_version,
@@ -26,8 +31,9 @@ app = FastAPI(
         "Provides PDF upload, extraction, word-based chunking, Sentence Transformers embeddings, "
         "persistent ChromaDB vector search, and grounded Google Gemini RAG chat."
     ),
-    docs_url="/docs",
-    redoc_url="/redoc",
+    docs_url=None if _hide_api_docs else "/docs",
+    redoc_url=None if _hide_api_docs else "/redoc",
+    openapi_url=None if _hide_api_docs else "/openapi.json",
     lifespan=lifespan,
 )
 

@@ -129,10 +129,13 @@ def _retrieve_balanced_context(
     target_doc_ids: List[str],
     top_k: int,
     include_first_page: bool,
+    owner_id: Optional[str] = None,
 ) -> List[Dict[str, object]]:
     """Retrieve chunks evenly across multiple documents so none gets crowded out."""
     capped_ids = target_doc_ids[:MAX_MULTI_DOCS]
     per_doc_k = max(2, min(3, max(top_k, 4) // max(1, len(capped_ids)) + 1))
+
+    owner_kwargs = {"owner_id": owner_id} if owner_id is not None else {}
 
     collected: List[Dict[str, object]] = []
     for doc_id in capped_ids:
@@ -140,11 +143,14 @@ def _retrieve_balanced_context(
             query_embedding=query_embedding,
             top_k=per_doc_k,
             document_ids=[doc_id],
+            **owner_kwargs,
         )
         collected.extend(doc_matches)
 
         if include_first_page:
-            first_chunk = get_first_page_chunk(doc_id, query_embedding=query_embedding)
+            first_chunk = get_first_page_chunk(
+                doc_id, query_embedding=query_embedding, **owner_kwargs
+            )
             if first_chunk is not None:
                 # Preserve real similarity score if the chunk was already retrieved.
                 existing = next(
@@ -204,16 +210,20 @@ def _deduplicate_sources(matches: List[Dict[str, object]]) -> List[SourceCitatio
     return citations
 
 
-def handle_chat_request(request: ChatRequest) -> ChatResponse:
+def handle_chat_request(
+    request: ChatRequest,
+    owner_id: Optional[str] = None,
+) -> ChatResponse:
     """Execute the grounded RAG chat pipeline across single or multiple PDFs."""
     question = request.question.strip()
     if not question:
         raise ValueError("Question cannot be blank.")
 
     document_ids = _resolve_document_filter(request)
+    owner_kwargs = {"owner_id": owner_id} if owner_id is not None else {}
 
-    # 1. Verify indexed vectors exist accurately for single OR multiple IDs.
-    total_available = count_document_chunks(document_ids=document_ids)
+    # 1. Verify indexed vectors exist accurately for single OR multiple IDs (and owner).
+    total_available = count_document_chunks(document_ids=document_ids, **owner_kwargs)
     if total_available == 0:
         return ChatResponse(
             question=question,
@@ -231,7 +241,7 @@ def handle_chat_request(request: ChatRequest) -> ChatResponse:
         )
 
     # 2. Identify active indexed documents, explicit filename mentions, & multi-doc intent.
-    indexed_docs = list_indexed_documents(document_ids=document_ids)
+    indexed_docs = list_indexed_documents(document_ids=document_ids, **owner_kwargs)
     available_doc_ids = [doc["document_id"] for doc in indexed_docs]
     mentioned_doc_ids = _find_mentioned_documents(question, indexed_docs)
     is_multi_overview = _is_multi_doc_overview_query(question) and len(available_doc_ids) >= 2
@@ -252,6 +262,7 @@ def handle_chat_request(request: ChatRequest) -> ChatResponse:
             target_doc_ids=available_doc_ids,
             top_k=request.top_k,
             include_first_page=True,
+            **owner_kwargs,
         )
         relevant_matches = matches
         retrieval_mode = "multi_doc_overview"
@@ -262,6 +273,7 @@ def handle_chat_request(request: ChatRequest) -> ChatResponse:
             query_embedding=query_embedding,
             top_k=request.top_k,
             document_ids=document_ids,
+            **owner_kwargs,
         )
         global_relevant = [
             m for m in global_matches if float(m.get("score") or 0.0) >= threshold
@@ -271,6 +283,7 @@ def handle_chat_request(request: ChatRequest) -> ChatResponse:
             target_doc_ids=mentioned_doc_ids,
             top_k=request.top_k,
             include_first_page=True,
+            **owner_kwargs,
         )
         relevant_matches = _merge_unique_chunks(global_relevant + mentioned_matches)[
             :MAX_MULTI_DOC_CONTEXT_CHUNKS
@@ -283,6 +296,7 @@ def handle_chat_request(request: ChatRequest) -> ChatResponse:
             target_doc_ids=available_doc_ids,
             top_k=request.top_k,
             include_first_page=False,
+            **owner_kwargs,
         )
         relevant_matches = [
             m for m in matches if float(m.get("score") or 0.0) >= threshold
@@ -293,6 +307,7 @@ def handle_chat_request(request: ChatRequest) -> ChatResponse:
             query_embedding=query_embedding,
             top_k=request.top_k,
             document_ids=document_ids,
+            **owner_kwargs,
         )
         relevant_matches = [
             m for m in matches if float(m.get("score") or 0.0) >= threshold

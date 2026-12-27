@@ -1,7 +1,9 @@
-import { useState } from 'react';
-import { Check, Moon, RotateCcw, Sun } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { useNavigate } from 'react-router-dom';
+import { Check, LogOut, Moon, RotateCcw, Shield, Sun } from 'lucide-react';
 import MainLayout from '../layouts/MainLayout';
 import { useAppContext } from '../context/AppContext';
+import { useAuth } from '../context/AuthContext';
 import { useTheme } from '../context/ThemeContext';
 import { ROADMAP_PHASES } from '../data/mockData';
 import { API_BASE_URL } from '../services/api';
@@ -11,18 +13,24 @@ import { API_BASE_URL } from '../services/api';
  * and Phase 1–9 roadmap transparency.
  */
 export default function Settings() {
+  const navigate = useNavigate();
   const { profile, setProfile, backendHealth, resetLocalWorkspace } = useAppContext();
+  const { user, isAuthenticated, signOut } = useAuth();
   const { theme, setTheme } = useTheme();
 
   const [formState, setFormState] = useState(profile);
   const [savedNotice, setSavedNotice] = useState(false);
+
+  useEffect(() => {
+    setFormState(profile);
+  }, [profile]);
 
   const handleSaveProfile = (event) => {
     event.preventDefault();
     setProfile({
       name: formState.name.trim() || 'Alex Morgan',
       role: formState.role.trim() || 'Researcher',
-      email: formState.email.trim() || 'alex.morgan@research.local',
+      email: user?.email || formState.email.trim() || 'alex.morgan@research.local',
       workspaceName: formState.workspaceName.trim() || 'Personal Research Library',
     });
     setSavedNotice(true);
@@ -31,13 +39,12 @@ export default function Settings() {
 
   const handleReset = () => {
     resetLocalWorkspace();
-    setFormState({
-      name: 'Alex Morgan',
-      role: 'Product Researcher',
-      email: 'alex.morgan@research.local',
-      workspaceName: 'Personal Research Library',
-    });
     setSavedNotice(false);
+  };
+
+  const handleSignOut = async () => {
+    await signOut();
+    navigate('/login', { replace: true });
   };
 
   return (
@@ -100,7 +107,8 @@ export default function Settings() {
                     id="profile-email"
                     type="email"
                     className="field-input"
-                    value={formState.email}
+                    value={user?.email || formState.email}
+                    readOnly={isAuthenticated}
                     onChange={(e) => setFormState({ ...formState, email: e.target.value })}
                   />
                 </div>
@@ -128,6 +136,41 @@ export default function Settings() {
               </div>
             </form>
           </section>
+
+          {/* Account & Session */}
+          {isAuthenticated && (
+            <section className="section-panel">
+              <div className="section-panel-header">
+                <h3 className="section-panel-title">Account & Session</h3>
+                <span className="pill pill-success">
+                  <Shield size={12} /> Signed In
+                </span>
+              </div>
+
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 12,
+                  flexWrap: 'wrap',
+                }}
+              >
+                <div>
+                  <div style={{ fontSize: 14, fontWeight: 500, color: 'var(--text-primary)' }}>
+                    {user?.email}
+                  </div>
+                  <div style={{ fontSize: 12.5, color: 'var(--text-tertiary)', marginTop: 2 }}>
+                    Chat history and preferences are isolated to this account on this browser.
+                  </div>
+                </div>
+                <button type="button" className="btn btn-secondary btn-sm" onClick={handleSignOut}>
+                  <LogOut size={14} />
+                  <span>Sign Out</span>
+                </button>
+              </div>
+            </section>
+          )}
 
           {/* Appearance Settings */}
           <section className="section-panel">

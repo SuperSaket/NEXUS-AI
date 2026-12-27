@@ -1,7 +1,8 @@
 """Chat endpoint powered by the Phase 5 RAG pipeline and Google Gemini."""
 
-from fastapi import APIRouter, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, status
 
+from app.auth.security import AuthenticatedUser, get_current_user
 from app.db.pgvector_store import PgVectorStoreError
 from app.db.supabase_client import SupabaseClientError, SupabaseConfigurationError
 from app.models.schemas import ChatRequest, ChatResponse
@@ -31,16 +32,21 @@ router = APIRouter(prefix="/api", tags=["Chat"])
     response_model=ChatResponse,
     summary="Ask a grounded question across indexed documents (RAG + Gemini)",
 )
-def chat_endpoint(payload: ChatRequest) -> ChatResponse:
-    """Retrieve relevant ChromaDB chunks and generate a grounded Gemini answer."""
+def chat_endpoint(
+    payload: ChatRequest,
+    current_user: AuthenticatedUser | None = Depends(get_current_user),
+) -> ChatResponse:
+    """Retrieve relevant document chunks and generate a grounded Gemini answer."""
     if not payload.question.strip():
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Question cannot be blank.",
         )
 
+    owner_id = current_user.user_id if current_user is not None else None
+
     try:
-        return handle_chat_request(payload)
+        return handle_chat_request(payload, owner_id=owner_id)
     except (InvalidDocumentIdError, ValueError) as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,

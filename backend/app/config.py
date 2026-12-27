@@ -56,6 +56,16 @@ class Settings:
     ).strip()
     signed_url_ttl_seconds: int = int(os.getenv("SIGNED_URL_TTL_SECONDS", "300"))
 
+    # Authentication feature flag (keep false until frontend auth cutover is ready).
+    auth_enabled: bool = os.getenv("AUTH_ENABLED", "false").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+    supabase_jwt_issuer: str = os.getenv("SUPABASE_JWT_ISSUER", "").strip()
+    supabase_jwks_url: str = os.getenv("SUPABASE_JWKS_URL", "").strip()
+
     # Retrieval gating threshold (recalibrate when switching embedding models).
     min_relevance_score: float = float(os.getenv("MIN_RELEVANCE_SCORE", "0.15"))
 
@@ -96,6 +106,23 @@ class Settings:
     def use_supabase(self) -> bool:
         """Return True when Supabase Storage, Postgres, and pgvector are active."""
         return (self.storage_backend or "local").strip().lower() == "supabase"
+
+    @property
+    def resolved_jwt_issuer(self) -> str:
+        """Return configured Supabase JWT issuer, defaulting to {SUPABASE_URL}/auth/v1."""
+        if self.supabase_jwt_issuer:
+            return self.supabase_jwt_issuer.rstrip("/")
+        if self.supabase_url:
+            return f"{self.supabase_url.rstrip('/')}/auth/v1"
+        return ""
+
+    @property
+    def resolved_jwks_url(self) -> str:
+        """Return configured JWKS URL, defaulting to Supabase Auth's public JWKS endpoint."""
+        if self.supabase_jwks_url:
+            return self.supabase_jwks_url
+        issuer = self.resolved_jwt_issuer
+        return f"{issuer}/.well-known/jwks.json" if issuer else ""
 
     def ensure_storage_dirs(self) -> None:
         """Guarantee that local upload and vector storage directories exist."""

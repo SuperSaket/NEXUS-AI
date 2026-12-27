@@ -1,8 +1,8 @@
 /**
- * NEXUS AI — Reusable API Service Layer (Phase 6 — Live FastAPI Integration)
+ * NEXUS AI — Reusable API Service Layer (Phase 7C — Auth-Aware FastAPI Integration)
  *
  * All frontend requests to the Python FastAPI backend pass through this file.
- * Never place API keys (such as GEMINI_API_KEY) in frontend code.
+ * Never place service-role or LLM API keys (such as GEMINI_API_KEY) in frontend code.
  */
 
 const DEFAULT_API_BASE_URL = import.meta.env.PROD
@@ -12,6 +12,41 @@ const DEFAULT_API_BASE_URL = import.meta.env.PROD
 export const API_BASE_URL = (
   import.meta.env.VITE_API_BASE_URL || DEFAULT_API_BASE_URL
 ).replace(/\/$/, '');
+
+let authHandlers = {
+  getAccessToken: () => null,
+  refreshAccessToken: async () => null,
+  onUnauthorized: async () => {},
+};
+
+/**
+ * Register token/refresh/unauthorized callbacks from AuthContext without
+ * creating circular imports between api.js and AuthContext.jsx.
+ */
+export function registerAuthHandlers(handlers = {}) {
+  authHandlers = {
+    getAccessToken:
+      typeof handlers.getAccessToken === 'function'
+        ? handlers.getAccessToken
+        : () => null,
+    refreshAccessToken:
+      typeof handlers.refreshAccessToken === 'function'
+        ? handlers.refreshAccessToken
+        : async () => null,
+    onUnauthorized:
+      typeof handlers.onUnauthorized === 'function'
+        ? handlers.onUnauthorized
+        : async () => {},
+  };
+}
+
+function buildAuthHeaders(baseHeaders, token) {
+  const headers = new Headers(baseHeaders || {});
+  if (token && !headers.has('Authorization')) {
+    headers.set('Authorization', `Bearer ${token}`);
+  }
+  return headers;
+}
 
 async function parseErrorMessage(response) {
   try {
@@ -29,10 +64,11 @@ async function parseErrorMessage(response) {
 
 const DEFAULT_TIMEOUT_MS = 60000;
 
-async function apiRequest(path, options = {}) {
-  const { timeoutMs = DEFAULT_TIMEOUT_MS, signal: externalSignal, ...fetchOptions } = options;
-  const url = `${API_BASE_URL}${path}`;
-
+async function fetchWithAuth(
+  url,
+  fetchOptions = {},
+  { requiresAuth = true, timeoutMs = DEFAULT_TIMEOUT_MS, externalSignal = undefined } = {}
+) {
   const controller = new AbortController();
   let timedOut = false;
 
@@ -52,9 +88,28 @@ async function apiRequest(path, options = {}) {
     externalSignal.addEventListener('abort', forwardAbort, { once: true });
   }
 
-  let response;
+  const runFetch = (token) => {
+    const headers = requiresAuth
+      ? buildAuthHeaders(fetchOptions.headers, token)
+      : fetchOptions.headers;
+    return fetch(url, { ...fetchOptions, headers, signal: controller.signal });
+  };
+
   try {
-    response = await fetch(url, { ...fetchOptions, signal: controller.signal });
+    const initialToken = requiresAuth ? authHandlers.getAccessToken() : null;
+    let response = await runFetch(initialToken);
+
+    if (requiresAuth && response.status === 401) {
+      const refreshedToken = await authHandlers.refreshAccessToken();
+      if (refreshedToken) {
+        response = await runFetch(refreshedToken);
+      }
+      if (response.status === 401) {
+        await authHandlers.onUnauthorized();
+      }
+    }
+
+    return response;
   } catch (err) {
     if (err?.name === 'AbortError') {
       if (timedOut) {
@@ -73,6 +128,22 @@ async function apiRequest(path, options = {}) {
       externalSignal.removeEventListener('abort', forwardAbort);
     }
   }
+}
+
+async function apiRequest(path, options = {}) {
+  const {
+    timeoutMs = DEFAULT_TIMEOUT_MS,
+    signal: externalSignal,
+    requiresAuth = true,
+    ...fetchOptions
+  } = options;
+  const url = `${API_BASE_URL}${path}`;
+
+  const response = await fetchWithAuth(url, fetchOptions, {
+    requiresAuth,
+    timeoutMs,
+    externalSignal,
+  });
 
   if (!response.ok) {
     const message = await parseErrorMessage(response);
@@ -85,9 +156,9 @@ async function apiRequest(path, options = {}) {
   return response.json();
 }
 
-/** GET /api/health */
+/** GET /api/health (public) */
 export async function getBackendHealth() {
-  const data = await apiRequest('/api/health');
+  const data = await apiRequest('/api/health', { requiresAuth: false });
   return {
     connected: true,
     status: data.status,
@@ -127,7 +198,11 @@ export function withPdfPageFragment(url, pageNumber = null) {
  */
 export async function getDocumentSignedUrl(documentId, { signal = undefined } = {}) {
   const endpoint = `${API_BASE_URL}/api/documents/${encodeURIComponent(documentId)}/file?format=json`;
-  const response = await fetch(endpoint, { signal });
+  const response = await fetchWithAuth(
+    endpoint,
+    {},
+    { requiresAuth: true, externalSignal: signal }
+  );
   if (!response.ok) {
     const message = await parseErrorMessage(response);
     const error = new Error(message);

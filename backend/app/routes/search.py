@@ -1,7 +1,8 @@
 """Semantic search endpoint powered by Sentence Transformers and ChromaDB."""
 
-from fastapi import APIRouter, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, status
 
+from app.auth.security import AuthenticatedUser, get_current_user
 from app.db.pgvector_store import PgVectorStoreError
 from app.db.supabase_client import SupabaseClientError, SupabaseConfigurationError
 from app.models.schemas import SearchRequest, SearchResponse, SearchResultItem
@@ -27,7 +28,10 @@ router = APIRouter(prefix="/api", tags=["Search"])
     response_model=SearchResponse,
     summary="Semantic search across indexed document chunks",
 )
-def semantic_search(payload: SearchRequest) -> SearchResponse:
+def semantic_search(
+    payload: SearchRequest,
+    current_user: AuthenticatedUser | None = Depends(get_current_user),
+) -> SearchResponse:
     """Embed a user question and retrieve the most relevant stored chunks."""
     question = payload.question.strip()
     if not question:
@@ -36,6 +40,7 @@ def semantic_search(payload: SearchRequest) -> SearchResponse:
             detail="Question cannot be blank.",
         )
 
+    owner_id = current_user.user_id if current_user is not None else None
     document_ids = None
     filtered_id = None
     if payload.document_id is not None and payload.document_id.strip():
@@ -54,6 +59,7 @@ def semantic_search(payload: SearchRequest) -> SearchResponse:
             query_embedding=query_embedding,
             top_k=payload.top_k,
             document_ids=document_ids,
+            owner_id=owner_id,
         )
     except ValueError as exc:
         raise HTTPException(
